@@ -1,0 +1,117 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="nexus-csrf-token" content="__NEXUS_CSRF_TOKEN__">
+  <title>NEXUS — Local Multi-Provider Chat</title>
+  <link rel="stylesheet" href="/static/styles.css">
+</head>
+<body>
+  <div class="app-shell">
+    <aside class="sidebar">
+      <div class="brand">
+        <div class="brand-mark">N</div>
+        <div>
+          <div class="brand-title">NEXUS</div>
+          <div class="brand-sub">Local-first orchestration</div>
+        </div>
+      </div>
+
+      <div id="policyBanner" class="policy-banner"></div>
+
+      <div class="sidebar-section">
+        <div class="section-header">
+          <span>Conversations</span>
+          <button id="newConvBtn" class="btn btn-sm btn-primary" type="button">+ New</button>
+        </div>
+        <div id="conversationList" class="conversation-list"></div>
+      </div>
+
+      <div class="sidebar-section providers-section">
+        <div class="section-header">
+          <span>Providers</span>
+          <span id="providerCountBadge" class="badge badge-muted">0</span>
+        </div>
+        <div id="providerList" class="provider-list"></div>
+      </div>
+    </aside>
+
+    <main class="main-pane">
+      <header class="topbar">
+        <div class="topbar-left">
+          <h1 id="convTitle" class="conv-title">Select or start a conversation</h1>
+          <div id="convMeta" class="conv-meta">Loopback only · No external packages · Unverified auth</div>
+        </div>
+        <div class="topbar-actions">
+          <button id="renameConvBtn" class="btn btn-sm" type="button" disabled>Rename</button>
+          <button id="deleteConvBtn" class="btn btn-sm btn-danger" type="button" disabled>Delete</button>
+          <button id="toggleDrawerBtn" class="btn btn-sm" type="button">Event Log</button>
+        </div>
+      </header>
+
+      <div id="statusNotice" class="status-notice hidden" role="status"></div>
+
+      <section id="timeline" class="timeline" aria-live="polite">
+        <div class="empty-state">
+          <h2>One chat. Any combination of providers.</h2>
+          <p>Select 1, 2, 3, 4, 5, or more configured adapters concurrently with attributed responses, error isolation, durable SQLite history, and provenance-tracked handoffs.</p>
+          <button id="emptyNewConvBtn" class="btn btn-primary" type="button">Create conversation</button>
+        </div>
+      </section>
+
+      <footer class="composer-area">
+        <div id="handoffBanner" class="handoff-banner hidden">
+          <div class="handoff-banner-header">
+            <strong id="handoffBannerTitle">Handoff</strong>
+            <button id="cancelHandoffBtn" class="btn btn-xs" type="button">Cancel</button>
+          </div>
+          <div id="handoffBannerSource" class="handoff-banner-source"></div>
+        </div>
+
+        <div class="target-bar">
+          <div class="target-bar-label">Targets:</div>
+          <div id="targetChips" class="target-chips"></div>
+          <div class="target-bar-actions">
+            <button id="selectAllTargetsBtn" class="btn btn-xs" type="button">All</button>
+            <button id="clearTargetsBtn" class="btn btn-xs" type="button">Clear</button>
+          </div>
+        </div>
+
+        <div id="resolvedTargetsHint" class="resolved-hint"></div>
+
+        <div id="contextDisclosure" class="context-disclosure">
+          <div class="context-disclosure-bar">
+            <span id="contextDisclosureSummary" class="context-disclosure-summary">Context snapshot: no conversation selected.</span>
+            <div class="context-disclosure-actions">
+              <button id="refreshContextPreviewBtn" class="btn btn-xs" type="button" disabled>Refresh preview</button>
+              <button id="toggleContextPreviewBtn" class="btn btn-xs" type="button" aria-controls="contextPreviewPanel" aria-expanded="false" disabled>Preview exact context</button>
+            </div>
+          </div>
+          <div id="contextPreviewPanel" class="context-preview-panel hidden"></div>
+        </div>
+
+        <form id="composerForm" class="composer-form">
+          <textarea
+            id="promptInput"
+            rows="2"
+            placeholder="Message selected providers (or use @antigravity @claude @gemini @codex)... Shift+Enter for newline"
+          ></textarea>
+          <button id="sendBtn" class="btn btn-primary send-btn" type="submit">Send</button>
+        </form>
+      </footer>
+    </main>
+
+    <aside id="inspectorDrawer" class="inspector-drawer hidden">
+      <div class="drawer-tabs">
+        <button id="tabEventsBtn" class="drawer-tab active" type="button">Event Log</button>
+        <button id="tabProviderBtn" class="drawer-tab" type="button">Provider Info</button>
+        <button id="closeDrawerBtn" class="btn btn-xs drawer-close" type="button">Close</button>
+      </div>
+      <div id="eventsPanel" class="drawer-panel"></div>
+      <div id="providerDetailPanel" class="drawer-panel hidden"></div>
+    </aside>
+  </div>
+  <script src="/static/app.js"></script>
+</body>
+</html>

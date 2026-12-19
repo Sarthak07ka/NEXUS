@@ -1,0 +1,902 @@
+"use strict";
+
+const PROVIDER_COLORS = {
+  antigravity: "#56b6c2",
+  claude: "#e5a93c",
+  gemini: "#8f7ae5",
+  codex: "#2ecc71",
+  chatgpt: "#8896a8",
+};
+
+const FALLBACK_COLORS = ["#4c8dff", "#e06c9f", "#f08c4b", "#56c2a2", "#b388eb", "#d9c25b"];
+
+function providerColor(id) {
+  if (PROVIDER_COLORS[id]) return PROVIDER_COLORS[id];
+  let hash = 0;
+  for (let i = 0; i < id.length; i += 1) {
+    hash = (hash * 31 + id.charCodeAt(i)) >>> 0;
+  }
+  return FALLBACK_COLORS[hash % FALLBACK_COLORS.length];
+}
+
+function el(tag, className, text) {
+  const node = document.createElement(tag);
+  if (className) node.className = className;
+  if (text !== undefined && text !== null) node.textContent = String(text);
+  return node;
+}
+
+function formatTime(iso) {
+  if (!iso) return "";
+  try {
+    return new Date(iso).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return iso;
+  }
+}
+
+const csrfMeta = document.querySelector('meta[name="nexus-csrf-token"]');
+const CSRF_TOKEN = csrfMeta ? csrfMeta.getAttribute("content") || "" : "";
+
+const state = {
+  status: null,
+  providers: [],
+  conversations: [],
+  activeConversationId: null,
+  snapshot: null,
+  lastEventId: 0,
+  selectedTargets: new Set(),
+  handoffSource: null,
+  selectedProviderDetailId: null,
+  contextPreview: null,
+  contextPreviewOpen: true,
+  contextMayBeStale: false,
+  pollTimer: null,
+};
+
+const dom = {
+  policyBanner: document.getElementById("policyBanner"),
+  conversationList: document.getElementById("conversationList"),
+  providerList: document.getElementById("providerList"),
+  providerCountBadge: document.getElementById("providerCountBadge"),
+  convTitle: document.getElementById("convTitle"),
+  convMeta: document.getElementById("convMeta"),
+  newConvBtn: document.getElementById("newConvBtn"),
+  emptyNewConvBtn: document.getElementById("emptyNewConvBtn"),
+  renameConvBtn: document.getElementById("renameConvBtn"),
+  deleteConvBtn: document.getElementById("deleteConvBtn"),
+  toggleDrawerBtn: document.getElementById("toggleDrawerBtn"),
+  statusNotice: document.getElementById("statusNotice"),
+  timeline: document.getElementById("timeline"),
+  handoffBanner: document.getElementById("handoffBanner"),
+  handoffBannerTitle: document.getElementById("handoffBannerTitle"),
+  handoffBannerSource: document.getElementById("handoffBannerSource"),
+  cancelHandoffBtn: document.getElementById("cancelHandoffBtn"),
+  targetChips: document.getElementById("targetChips"),
+  selectAllTargetsBtn: document.getElementById("selectAllTargetsBtn"),
+  clearTargetsBtn: document.getElementById("clearTargetsBtn"),
+  resolvedTargetsHint: document.getElementById("resolvedTargetsHint"),
+  contextDisclosureSummary: document.getElementById("contextDisclosureSummary"),
+  refreshContextPreviewBtn: document.getElementById("refreshContextPreviewBtn"),
+  toggleContextPreviewBtn: document.getElementById("toggleContextPreviewBtn"),
+  contextPreviewPanel: document.getElementById("contextPreviewPanel"),
+  composerForm: document.getElementById("composerForm"),
+  promptInput: document.getElementById("promptInput"),
+  sendBtn: document.getElementById("sendBtn"),
+  inspectorDrawer: document.getElementById("inspectorDrawer"),
+  tabEventsBtn: document.getElementById("tabEventsBtn"),
+  tabProviderBtn: document.getElementById("tabProviderBtn"),
+  closeDrawerBtn: document.getElementById("closeDrawerBtn"),
+  eventsPanel: document.getElementById("eventsPanel"),
+  providerDetailPanel: document.getElementById("providerDetailPanel"),
+};
+
+function showNotice(message, kind = "info") {
+  dom.statusNotice.textContent = message;
+  dom.statusNotice.className = `status-notice ${kind}`;
+}
+
+function clearNotice() {
+  dom.statusNotice.className = "status-notice hidden";
+  dom.statusNotice.textContent = "";
+}
+
+async function apiRequest(url, options = {}) {
+  const headers = Object.assign({}, options.headers || {});
+  const method = (options.method || "GET").toUpperCase();
+  if (method !== "GET" && method !== "HEAD") {
+    headers["X-NEXUS-CSRF"] = CSRF_TOKEN;
+    if (options.body !== undefined) {
+      headers["Content-Type"] = "application/json";
+    }
+  }
+  const resp = await fetch(url, {
+    method,
+    headers,
+    body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
+    credentials: "same-origin",
+  });
+  let payload = {};
+  try {
+    payload = await resp.json();
+  } catch {
+    payload = {};
+  }
+  if (!resp.ok) {
+    const errMsg = (payload.error && payload.error.message) || `Request failed (${resp.status})`;
+    const err = new Error(errMsg);
+    err.status = resp.status;
+    err.code = payload.error && payload.error.code;
+    err.payload = payload;
+    throw err;
+  }
+  return payload;
+}
+
+function availabilityBadge(provider) {
+  if (provider.is_test_only) return el("span", "badge badge-info", "TEST-ONLY FAKE");
+  if (provider.availability === "available") return el("span", "badge badge-ok", "CLI found");
+  if (provider.availability === "missing_cli") return el("span", "badge badge-warn", "CLI missing");
+  return el("span", "badge badge-danger", "Unsupported");
+}
+
+function statusBadge(status) {
+  if (status === "completed") return el("span", "badge badge-ok", "completed");
+  if (status === "error") return el("span", "badge badge-danger", "error");
+  if (status === "timeout") return el("span", "badge badge-danger", "timeout");
+  if (status === "unavailable") return el("span", "badge badge-warn", "unavailable");
+  if (status === "unsupported") return el("span", "badge badge-warn", "unsupported");
+  if (status === "disabled_policy") return el("span", "badge badge-warn", "disabled by policy");
+  return el("span", "badge badge-muted", status);
+}
+
+function renderPolicyBanner() {
+  if (!state.status) return;
+  const live = Boolean(state.status.policy && state.status.policy.allow_unknown_or_paid);
+  dom.policyBanner.className = live ? "policy-banner live-enabled" : "policy-banner";
+  dom.policyBanner.textContent = live
+    ? `Loopback ${state.status.bind_host}:${state.status.bind_port} · Live unknown/paid execution OPTED IN (verify billing manually).`
+    : `Loopback ${state.status.bind_host}:${state.status.bind_port} · Unknown/paid execution disabled by default. Cost is never assumed zero.`;
+}
+
+function renderProviders() {
+  dom.providerCountBadge.textContent = String(state.providers.length);
+  dom.providerList.textContent = "";
+  for (const provider of state.providers) {
+    const card = el("button", "provider-card");
+    card.type = "button";
+    const top = el("div", "provider-card-top");
+    const nameWrap = el("div", "provider-name-wrap");
+    const dot = el("span", "provider-dot");
+    dot.style.background = providerColor(provider.id);
+    nameWrap.appendChild(dot);
+    nameWrap.appendChild(el("span", "", provider.display_name));
+    top.appendChild(nameWrap);
+    top.appendChild(availabilityBadge(provider));
+    card.appendChild(top);
+
+    const badges = el("div", "provider-badges");
+    if (provider.execution_enabled) {
+      badges.appendChild(el("span", "badge badge-info", "execution enabled"));
+    } else {
+      badges.appendChild(el("span", "badge badge-muted", "disabled"));
+    }
+    badges.appendChild(el("span", "badge badge-muted", `cost: ${provider.cost_policy}`));
+    if (!provider.auth_verified) {
+      badges.appendChild(el("span", "badge badge-muted", "auth unverified"));
+    }
+    card.appendChild(badges);
+
+    card.addEventListener("click", () => {
+      state.selectedProviderDetailId = provider.id;
+      openDrawer("provider");
+      renderProviderDetail();
+    });
+    dom.providerList.appendChild(card);
+  }
+}
+
+function renderProviderDetail() {
+  dom.providerDetailPanel.textContent = "";
+  const provider =
+    state.providers.find((p) => p.id === state.selectedProviderDetailId) || state.providers[0];
+  if (!provider) {
+    dom.providerDetailPanel.appendChild(el("div", "detail-block", "No providers registered."));
+    return;
+  }
+
+  const head = el("div", "detail-block");
+  const title = el("strong", "", `${provider.display_name} (${provider.id})`);
+  head.appendChild(title);
+  head.appendChild(el("div", "", provider.integration_summary));
+  const badgeRow = el("div", "provider-badges");
+  badgeRow.appendChild(availabilityBadge(provider));
+  badgeRow.appendChild(el("span", "badge badge-muted", `cost: ${provider.cost_policy}`));
+  badgeRow.appendChild(
+    el("span", provider.execution_enabled ? "badge badge-info" : "badge badge-warn", provider.execution_enabled ? "enabled" : "blocked")
+  );
+  head.appendChild(badgeRow);
+  dom.providerDetailPanel.appendChild(head);
+
+  const cmdBlock = el("div", "detail-block");
+  cmdBlock.appendChild(el("div", "detail-label", "Documented command"));
+  cmdBlock.appendChild(el("div", "detail-mono", provider.documented_command || "None (unsupported integration)"));
+  cmdBlock.appendChild(el("div", "detail-label", "Detected binary path"));
+  cmdBlock.appendChild(el("div", "detail-mono", provider.binary_path || "Not found on PATH"));
+  dom.providerDetailPanel.appendChild(cmdBlock);
+
+  const policyBlock = el("div", "detail-block");
+  policyBlock.appendChild(el("div", "detail-label", "Execution policy"));
+  policyBlock.appendChild(el("div", "", provider.execution_enabled ? "Allowed by current server policy." : `${provider.block_code}: ${provider.block_reason}`));
+  policyBlock.appendChild(el("div", "detail-label", "Tool / Sandbox safety"));
+  policyBlock.appendChild(
+    el(
+      "div",
+      "",
+      `${provider.safety_profile || "unverified"} (verified=${Boolean(provider.safety_verified)}): ${provider.safety_note || "Not verified locally."}`
+    )
+  );
+  policyBlock.appendChild(el("div", "detail-label", "Cost note"));
+  policyBlock.appendChild(el("div", "", provider.cost_note));
+  policyBlock.appendChild(el("div", "detail-label", "Auth note"));
+  policyBlock.appendChild(el("div", "", provider.auth_note));
+  dom.providerDetailPanel.appendChild(policyBlock);
+
+  if (provider.limitations && provider.limitations.length) {
+    const limBlock = el("div", "detail-block");
+    limBlock.appendChild(el("div", "detail-label", "Limitations"));
+    const ul = el("ul", "detail-list");
+    for (const item of provider.limitations) {
+      ul.appendChild(el("li", "", item));
+    }
+    limBlock.appendChild(ul);
+    dom.providerDetailPanel.appendChild(limBlock);
+  }
+}
+
+function renderConversations() {
+  dom.conversationList.textContent = "";
+  if (!state.conversations.length) {
+    dom.conversationList.appendChild(el("div", "conv-item-sub", "No conversations yet."));
+    return;
+  }
+  for (const conv of state.conversations) {
+    const btn = el("button", `conv-item${conv.id === state.activeConversationId ? " active" : ""}`);
+    btn.type = "button";
+    btn.appendChild(el("div", "conv-item-title", conv.title));
+    btn.appendChild(el("div", "conv-item-sub", `${conv.message_count || 0} msgs · ${formatTime(conv.updated_at)}`));
+    btn.addEventListener("click", () => selectConversation(conv.id));
+    dom.conversationList.appendChild(btn);
+  }
+}
+
+function parseMentionsFromInput(text) {
+  const regex = /(?:^|[\s(\[{])@([a-zA-Z0-9][a-zA-Z0-9_-]*)/g;
+  const map = new Map();
+  for (const p of state.providers) {
+    map.set(p.id.toLowerCase(), p.id);
+    if (p.binary_name) map.set(p.binary_name.toLowerCase(), p.id);
+  }
+  const found = [];
+  let match = regex.exec(text || "");
+  while (match !== null) {
+    const pid = map.get(match[1].toLowerCase());
+    if (pid && !found.includes(pid)) found.push(pid);
+    match = regex.exec(text || "");
+  }
+  return found;
+}
+
+function getEffectiveTargets() {
+  const combined = Array.from(state.selectedTargets);
+  for (const m of parseMentionsFromInput(dom.promptInput.value)) {
+    if (!combined.includes(m)) combined.push(m);
+  }
+  return combined;
+}
+
+function renderTargetChips() {
+  dom.targetChips.textContent = "";
+  for (const p of state.providers) {
+    const selected = state.selectedTargets.has(p.id);
+    const label = el("label", `target-chip${selected ? " selected" : ""}`);
+    const checkbox = document.createElement("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = selected;
+    checkbox.addEventListener("change", () => {
+      if (checkbox.checked) {
+        state.selectedTargets.add(p.id);
+      } else {
+        state.selectedTargets.delete(p.id);
+      }
+      renderTargetChips();
+      renderResolvedTargetsHint();
+    });
+    const dot = el("span", "provider-dot");
+    dot.style.background = providerColor(p.id);
+    label.appendChild(checkbox);
+    label.appendChild(dot);
+    label.appendChild(el("span", "", p.display_name));
+    dom.targetChips.appendChild(label);
+  }
+  renderResolvedTargetsHint();
+}
+
+function renderResolvedTargetsHint() {
+  const targets = getEffectiveTargets();
+  if (!targets.length) {
+    dom.resolvedTargetsHint.textContent =
+      "Select 1 or more providers above (or type @provider) — no two-agent limit.";
+    return;
+  }
+  const names = targets.map((id) => {
+    const p = state.providers.find((x) => x.id === id);
+    return p ? p.display_name : id;
+  });
+  dom.resolvedTargetsHint.textContent = `Next dispatch (${targets.length} concurrent target${targets.length === 1 ? "" : "s"}): ${names.join(", ")}`;
+}
+
+function renderHandoffBanner() {
+  if (!state.handoffSource) {
+    dom.handoffBanner.classList.add("hidden");
+    dom.sendBtn.textContent = "Send";
+    dom.promptInput.placeholder =
+      "Message selected providers (or use @antigravity @claude @gemini @codex)... Shift+Enter for newline";
+    renderContextDisclosure();
+    return;
+  }
+  const src = state.handoffSource;
+  dom.handoffBanner.classList.remove("hidden");
+  dom.handoffBannerTitle.textContent = `Targeted Handoff from ${src.sender_name} (${src.id})`;
+  dom.handoffBannerSource.textContent = (src.content || "").slice(0, 180);
+  dom.sendBtn.textContent = "Send Handoff";
+  dom.promptInput.placeholder = "Optional instruction for the target providers receiving this handoff...";
+  renderContextDisclosure();
+}
+
+function renderContextDisclosure() {
+  if (state.handoffSource) {
+    dom.contextDisclosureSummary.textContent =
+      `Targeted handoff mode: sends provenance envelope for ${state.handoffSource.id} only (excludes unrelated dialogue history and failed/blocked outputs).`;
+    dom.refreshContextPreviewBtn.disabled = true;
+    dom.toggleContextPreviewBtn.disabled = true;
+    dom.toggleContextPreviewBtn.setAttribute("aria-expanded", "false");
+    dom.contextPreviewPanel.classList.add("hidden");
+    return;
+  }
+  const preview = state.contextPreview;
+  if (!state.activeConversationId || !preview) {
+    dom.contextDisclosureSummary.textContent =
+      "Context snapshot: none yet (only completed prior dialogue messages are included; errors and blocked outputs are excluded).";
+    dom.refreshContextPreviewBtn.disabled = !state.activeConversationId;
+    dom.toggleContextPreviewBtn.disabled = true;
+    dom.toggleContextPreviewBtn.setAttribute("aria-expanded", "false");
+    dom.contextPreviewPanel.classList.add("hidden");
+    return;
+  }
+
+  dom.refreshContextPreviewBtn.disabled = false;
+  const fpShort = preview.context_fingerprint ? preview.context_fingerprint.slice(0, 12) : "none";
+  const excludedDetails = Object.entries(preview.excluded_by_status || {})
+    .map(([k, v]) => `${v} ${k}`)
+    .join(", ");
+  const parts = [
+    `Pinned preview fp:${fpShort}`,
+    `${preview.included_count}/${preview.max_messages} prior completed msg${preview.included_count === 1 ? "" : "s"} (${preview.total_chars}/${preview.max_chars} chars)`,
+  ];
+  if (preview.omitted_for_bounds > 0) {
+    parts.push(`${preview.omitted_for_bounds} older omitted for bounds`);
+  }
+  if (preview.excluded_count > 0) {
+    parts.push(`${preview.excluded_count} excluded (${excludedDetails})`);
+  } else {
+    parts.push("errors/blocked excluded");
+  }
+  if (state.contextMayBeStale) {
+    parts.push("new history arrived — click Refresh preview");
+  }
+  dom.contextDisclosureSummary.textContent = `Context disclosure: ${parts.join(" · ")}`;
+  dom.toggleContextPreviewBtn.disabled = false;
+  dom.toggleContextPreviewBtn.setAttribute("aria-expanded", state.contextPreviewOpen ? "true" : "false");
+  dom.toggleContextPreviewBtn.textContent = state.contextPreviewOpen
+    ? "Hide exact context"
+    : "Preview exact context";
+
+  if (!state.contextPreviewOpen) {
+    dom.contextPreviewPanel.classList.add("hidden");
+    return;
+  }
+  dom.contextPreviewPanel.classList.remove("hidden");
+  dom.contextPreviewPanel.textContent = "";
+  const exactText = preview.transmitted_context_text || "";
+  const metaLine = el(
+    "div",
+    "context-preview-meta",
+    `fingerprint=${preview.context_fingerprint} | cutoff_rowid=${preview.cutoff_rowid} | transmitted_chars=${exactText.length}`
+  );
+  dom.contextPreviewPanel.appendChild(metaLine);
+  dom.contextPreviewPanel.appendChild(
+    el(
+      "pre",
+      "context-preview-exact",
+      exactText || "(empty — no prior completed context will be prepended to your next prompt)"
+    )
+  );
+}
+
+async function loadContextPreview() {
+  if (!state.activeConversationId) {
+    state.contextPreview = null;
+    state.contextMayBeStale = false;
+    renderContextDisclosure();
+    return;
+  }
+  try {
+    const data = await apiRequest(
+      `/api/conversations/${encodeURIComponent(state.activeConversationId)}/context-preview`
+    );
+    state.contextPreview = data.context_preview || null;
+    state.contextMayBeStale = false;
+  } catch {
+    state.contextPreview = null;
+  }
+  renderContextDisclosure();
+}
+
+function renderTimeline() {
+  dom.timeline.textContent = "";
+  const snap = state.snapshot;
+  if (!snap) {
+    const empty = el("div", "empty-state");
+    empty.appendChild(el("h2", "", "One chat. Any combination of providers."));
+    empty.appendChild(
+      el(
+        "p",
+        "",
+        "Select any subset of Antigravity, Claude, Gemini, Codex, and ChatGPT concurrently. Unavailable CLIs, unsupported integrations, and policy-disabled providers are shown honestly."
+      )
+    );
+    const btn = el("button", "btn btn-primary", "Create conversation");
+    btn.type = "button";
+    btn.addEventListener("click", createConversation);
+    empty.appendChild(btn);
+    dom.timeline.appendChild(empty);
+    return;
+  }
+
+  dom.convTitle.textContent = snap.conversation.title;
+  dom.convMeta.textContent = `${snap.messages.length} messages · ${snap.runs.length} runs · ${snap.events.length} durable events`;
+
+  if (!snap.messages.length) {
+    const empty = el("div", "empty-state");
+    empty.appendChild(el("h2", "", "Ready to dispatch"));
+    empty.appendChild(
+      el(
+        "p",
+        "",
+        "Choose any number of target providers below and send a prompt. Each provider responds or reports its exact error/policy status independently."
+      )
+    );
+    dom.timeline.appendChild(empty);
+    return;
+  }
+
+  for (const msg of snap.messages) {
+    const card = el("article", `message-card role-${msg.role} status-${msg.status}`);
+    if (msg.role === "assistant") {
+      card.style.borderLeftColor =
+        msg.status === "completed" ? providerColor(msg.sender_id) : undefined;
+    }
+
+    const head = el("div", "message-header");
+    const authorGroup = el("div", "message-author-group");
+    if (msg.role === "assistant") {
+      const dot = el("span", "provider-dot");
+      dot.style.background = providerColor(msg.sender_id);
+      authorGroup.appendChild(dot);
+    }
+    authorGroup.appendChild(el("span", "message-author", msg.sender_name));
+    if (msg.role === "assistant") {
+      authorGroup.appendChild(statusBadge(msg.status));
+      if (msg.metadata && msg.metadata.is_test_only) {
+        authorGroup.appendChild(el("span", "badge badge-info", "TEST-ONLY"));
+      }
+      if (msg.metadata && msg.metadata.model) {
+        authorGroup.appendChild(el("span", "badge badge-muted", msg.metadata.model));
+      }
+      if (msg.metadata && msg.metadata.cost_policy) {
+        authorGroup.appendChild(el("span", "badge badge-muted", `cost:${msg.metadata.cost_policy}`));
+      }
+    }
+    if (msg.targets && msg.targets.length) {
+      authorGroup.appendChild(el("span", "badge badge-info", `→ ${msg.targets.join(", ")}`));
+    }
+    head.appendChild(authorGroup);
+    head.appendChild(el("span", "message-time", formatTime(msg.created_at)));
+    card.appendChild(head);
+
+    if (msg.provenance) {
+      const prov = msg.provenance;
+      const box = el("div", "provenance-box");
+      const shaShort = prov.source_content_sha256 ? prov.source_content_sha256.slice(0, 12) : "n/a";
+      box.appendChild(el("span", "", `Provenance: from ${prov.source_provider_name} (`));
+      box.appendChild(el("code", "", prov.source_message_id));
+      box.appendChild(el("span", "", `) · sha256:`));
+      box.appendChild(el("code", "", shaShort));
+      box.appendChild(el("span", "", ` · chain depth ${prov.chain_depth || 1}`));
+      card.appendChild(box);
+    }
+
+    card.appendChild(el("div", "message-body", msg.content));
+
+    const footer = el("div", "message-footer");
+    const metaLeft = el("div", "message-meta-left");
+    metaLeft.appendChild(el("span", "", msg.id));
+    if (msg.metadata && typeof msg.metadata.latency_ms === "number") {
+      metaLeft.appendChild(el("span", "", `${msg.metadata.latency_ms}ms`));
+    }
+    if (msg.metadata && typeof msg.metadata.error_code === "string" && msg.metadata.error_code) {
+      metaLeft.appendChild(el("span", "", `code:${msg.metadata.error_code}`));
+    }
+    if (msg.role === "user" && msg.metadata && msg.metadata.context_snapshot) {
+      const cs = msg.metadata.context_snapshot;
+      metaLeft.appendChild(
+        el(
+          "span",
+          "",
+          `context: ${cs.included_count} prior msg${cs.included_count === 1 ? "" : "s"} (${cs.total_chars} chars, ${cs.excluded_count} excluded, ${cs.omitted_for_bounds} omitted)`
+        )
+      );
+    }
+    footer.appendChild(metaLeft);
+
+    const handoffBtn = el("button", "btn btn-xs", "Hand off");
+    handoffBtn.type = "button";
+    handoffBtn.addEventListener("click", () => {
+      state.handoffSource = msg;
+      // Default handoff targets to other providers cleanly if none selected.
+      const others = state.providers.filter((p) => p.id !== msg.sender_id).map((p) => p.id);
+      if (state.selectedTargets.size === 0 || (state.selectedTargets.size === 1 && state.selectedTargets.has(msg.sender_id))) {
+        state.selectedTargets = new Set(others);
+        renderTargetChips();
+      }
+      renderHandoffBanner();
+      dom.promptInput.focus();
+    });
+    footer.appendChild(handoffBtn);
+    card.appendChild(footer);
+
+    dom.timeline.appendChild(card);
+  }
+
+  const runningRuns = (snap.runs || []).filter((r) => r.status === "running");
+  for (const run of runningRuns) {
+    dom.timeline.appendChild(
+      el("div", "run-pill", `Dispatching concurrently (${run.requested_targets.join(", ")})…`)
+    );
+  }
+
+  dom.timeline.scrollTop = dom.timeline.scrollHeight;
+}
+
+function renderEvents() {
+  dom.eventsPanel.textContent = "";
+  const events = (state.snapshot && state.snapshot.events) || [];
+  if (!events.length) {
+    dom.eventsPanel.appendChild(el("div", "detail-block", "No events recorded yet."));
+    return;
+  }
+  const ordered = events.slice().reverse();
+  for (const evt of ordered) {
+    const item = el("div", "event-item");
+    const head = el("div", "event-item-head");
+    head.appendChild(el("span", "event-type", `#${evt.id} ${evt.event_type}`));
+    head.appendChild(el("span", "", formatTime(evt.created_at)));
+    item.appendChild(head);
+    const sub = el("div", "conv-item-sub", `actor: ${evt.actor}${evt.run_id ? ` · ${evt.run_id}` : ""}`);
+    item.appendChild(sub);
+    item.appendChild(el("pre", "event-payload", JSON.stringify(evt.payload, null, 2)));
+    dom.eventsPanel.appendChild(item);
+  }
+}
+
+function openDrawer(tab) {
+  dom.inspectorDrawer.classList.remove("hidden");
+  const showEvents = tab !== "provider";
+  dom.tabEventsBtn.classList.toggle("active", showEvents);
+  dom.tabProviderBtn.classList.toggle("active", !showEvents);
+  dom.eventsPanel.classList.toggle("hidden", !showEvents);
+  dom.providerDetailPanel.classList.toggle("hidden", showEvents);
+}
+
+function stopPolling() {
+  if (state.pollTimer !== null) {
+    clearTimeout(state.pollTimer);
+    state.pollTimer = null;
+  }
+}
+
+function schedulePollIfRunning() {
+  stopPolling();
+  if (!state.activeConversationId || !state.snapshot) return;
+  const hasRunning = (state.snapshot.runs || []).some((r) => r.status === "running");
+  if (!hasRunning) return;
+  state.pollTimer = setTimeout(pollConversationEvents, 350);
+}
+
+async function pollConversationEvents() {
+  if (!state.activeConversationId) return;
+  try {
+    const data = await apiRequest(
+      `/api/conversations/${encodeURIComponent(state.activeConversationId)}/events?after_id=${state.lastEventId}`
+    );
+    state.lastEventId = data.last_event_id || state.lastEventId;
+    if (state.snapshot) {
+      state.snapshot.conversation = data.conversation;
+      state.snapshot.messages = data.messages;
+      state.snapshot.runs = data.runs;
+      if (data.events && data.events.length) {
+        const seen = new Set(state.snapshot.events.map((e) => e.id));
+        for (const e of data.events) {
+          if (!seen.has(e.id)) state.snapshot.events.push(e);
+        }
+        // Keep the user's pinned preview fingerprint unchanged during drafting,
+        // but flag that new completed/updated events arrived.
+        if (data.events.some((e) => e.event_type === "provider.completed" || e.event_type === "handoff.created" || e.event_type === "message.user")) {
+          state.contextMayBeStale = true;
+        }
+      }
+      renderTimeline();
+      renderEvents();
+      renderContextDisclosure();
+    }
+    schedulePollIfRunning();
+  } catch (err) {
+    showNotice(err.message, "error");
+  }
+}
+
+async function loadConversations() {
+  const data = await apiRequest("/api/conversations");
+  state.conversations = data.conversations || [];
+  renderConversations();
+}
+
+async function selectConversation(conversationId, options = {}) {
+  const preservePreviewOpen = Boolean(options.preservePreviewOpen);
+  stopPolling();
+  const isDifferentConversation = state.activeConversationId !== conversationId;
+  state.activeConversationId = conversationId;
+  if (!preservePreviewOpen || isDifferentConversation) {
+    state.contextPreviewOpen = true;
+  }
+  state.handoffSource = null;
+  renderHandoffBanner();
+  dom.renameConvBtn.disabled = false;
+  dom.deleteConvBtn.disabled = false;
+  try {
+    const snap = await apiRequest(`/api/conversations/${encodeURIComponent(conversationId)}`);
+    state.snapshot = snap;
+    state.lastEventId = snap.last_event_id || 0;
+    renderConversations();
+    renderTimeline();
+    renderEvents();
+    await loadContextPreview();
+    schedulePollIfRunning();
+  } catch (err) {
+    showNotice(err.message, "error");
+  }
+}
+
+async function createConversation() {
+  clearNotice();
+  try {
+    const data = await apiRequest("/api/conversations", { method: "POST", body: {} });
+    await loadConversations();
+    await selectConversation(data.conversation.id);
+    dom.promptInput.focus();
+  } catch (err) {
+    showNotice(err.message, "error");
+  }
+}
+
+async function renameActiveConversation() {
+  if (!state.activeConversationId || !state.snapshot) return;
+  const next = window.prompt("Rename conversation:", state.snapshot.conversation.title);
+  if (next === null || !next.trim()) return;
+  clearNotice();
+  try {
+    await apiRequest(`/api/conversations/${encodeURIComponent(state.activeConversationId)}`, {
+      method: "PATCH",
+      body: { title: next.trim() },
+    });
+    await loadConversations();
+    await selectConversation(state.activeConversationId, { preservePreviewOpen: true });
+  } catch (err) {
+    showNotice(err.message, "error");
+  }
+}
+
+async function deleteActiveConversation() {
+  if (!state.activeConversationId) return;
+  clearNotice();
+  try {
+    await apiRequest(`/api/conversations/${encodeURIComponent(state.activeConversationId)}`, {
+      method: "DELETE",
+    });
+    state.activeConversationId = null;
+    state.snapshot = null;
+    state.handoffSource = null;
+    state.contextPreview = null;
+    state.contextPreviewOpen = true;
+    dom.renameConvBtn.disabled = true;
+    dom.deleteConvBtn.disabled = true;
+    dom.convTitle.textContent = "Select or start a conversation";
+    renderHandoffBanner();
+    await loadConversations();
+    renderTimeline();
+    renderEvents();
+  } catch (err) {
+    showNotice(err.message, "error");
+  }
+}
+
+async function handleSubmit(event) {
+  event.preventDefault();
+  clearNotice();
+
+  const text = dom.promptInput.value.trim();
+  const targets = getEffectiveTargets();
+  if (!state.handoffSource && !text) {
+    showNotice("Enter a prompt before sending.", "error");
+    return;
+  }
+  if (!targets.length) {
+    showNotice("Select at least one target provider (or add an @mention).", "error");
+    return;
+  }
+
+  dom.sendBtn.disabled = true;
+  try {
+    if (!state.activeConversationId) {
+      const created = await apiRequest("/api/conversations", { method: "POST", body: {} });
+      state.activeConversationId = created.conversation.id;
+      state.contextPreview = created.context_preview || null;
+      state.contextPreviewOpen = true;
+      state.contextMayBeStale = false;
+      dom.renameConvBtn.disabled = false;
+      dom.deleteConvBtn.disabled = false;
+    }
+    const convId = state.activeConversationId;
+    if (state.handoffSource) {
+      await apiRequest(`/api/conversations/${encodeURIComponent(convId)}/handoff`, {
+        method: "POST",
+        body: {
+          source_message_id: state.handoffSource.id,
+          targets,
+          instruction: text,
+        },
+      });
+      state.handoffSource = null;
+      renderHandoffBanner();
+    } else {
+      if (!state.contextPreview || !state.contextPreview.context_fingerprint) {
+        await loadContextPreview();
+      }
+      const expectedFp = state.contextPreview && state.contextPreview.context_fingerprint;
+      if (!expectedFp) {
+        showNotice("Unable to load context preview fingerprint. Refresh preview and try again.", "error");
+        return;
+      }
+      await apiRequest(`/api/conversations/${encodeURIComponent(convId)}/messages`, {
+        method: "POST",
+        body: {
+          prompt: text,
+          targets,
+          expected_context_fingerprint: expectedFp,
+        },
+      });
+    }
+    dom.promptInput.value = "";
+    renderResolvedTargetsHint();
+    await loadConversations();
+    await selectConversation(convId, { preservePreviewOpen: true });
+  } catch (err) {
+    if (err.code === "stale_context_preview" && err.payload && err.payload.context_preview) {
+      // Do NOT clear the user's draft prompt. Refresh preview and force deliberate resend.
+      state.contextPreview = err.payload.context_preview;
+      state.contextPreviewOpen = true;
+      state.contextMayBeStale = false;
+      renderContextDisclosure();
+      try {
+        const snap = await apiRequest(`/api/conversations/${encodeURIComponent(state.activeConversationId)}`);
+        state.snapshot = snap;
+        state.lastEventId = snap.last_event_id || 0;
+        renderTimeline();
+        renderEvents();
+      } catch {
+        // Ignore secondary refresh error; primary stale notice stays visible.
+      }
+      showNotice(
+        "Context changed since your preview was loaded. Your prompt was NOT saved or sent to any provider. Review the refreshed exact context below, then click Send again.",
+        "error"
+      );
+      return;
+    }
+    showNotice(err.message, "error");
+  } finally {
+    dom.sendBtn.disabled = false;
+  }
+}
+
+async function bootstrap() {
+  try {
+    const [status, provData] = await Promise.all([
+      apiRequest("/api/status"),
+      apiRequest("/api/providers"),
+    ]);
+    state.status = status;
+    state.providers = provData.providers || [];
+    // Default selection includes all registered providers so users can immediately see multi-provider dispatch.
+    state.selectedTargets = new Set(state.providers.map((p) => p.id));
+    renderPolicyBanner();
+    renderProviders();
+    renderTargetChips();
+    renderProviderDetail();
+    await loadConversations();
+    if (state.conversations.length) {
+      await selectConversation(state.conversations[0].id);
+    } else {
+      renderTimeline();
+    }
+  } catch (err) {
+    showNotice(`Failed to initialize NEXUS UI: ${err.message}`, "error");
+  }
+}
+
+dom.newConvBtn.addEventListener("click", createConversation);
+dom.emptyNewConvBtn.addEventListener("click", createConversation);
+dom.renameConvBtn.addEventListener("click", renameActiveConversation);
+dom.deleteConvBtn.addEventListener("click", deleteActiveConversation);
+dom.cancelHandoffBtn.addEventListener("click", () => {
+  state.handoffSource = null;
+  renderHandoffBanner();
+});
+dom.refreshContextPreviewBtn.addEventListener("click", async () => {
+  await loadContextPreview();
+});
+dom.toggleContextPreviewBtn.addEventListener("click", () => {
+  state.contextPreviewOpen = !state.contextPreviewOpen;
+  renderContextDisclosure();
+});
+dom.selectAllTargetsBtn.addEventListener("click", () => {
+  state.selectedTargets = new Set(state.providers.map((p) => p.id));
+  renderTargetChips();
+});
+dom.clearTargetsBtn.addEventListener("click", () => {
+  state.selectedTargets = new Set();
+  renderTargetChips();
+});
+dom.promptInput.addEventListener("input", renderResolvedTargetsHint);
+dom.promptInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    dom.composerForm.requestSubmit();
+  }
+});
+dom.composerForm.addEventListener("submit", handleSubmit);
+dom.toggleDrawerBtn.addEventListener("click", () => {
+  if (dom.inspectorDrawer.classList.contains("hidden")) {
+    openDrawer("events");
+  } else {
+    dom.inspectorDrawer.classList.add("hidden");
+  }
+});
+dom.tabEventsBtn.addEventListener("click", () => openDrawer("events"));
+dom.tabProviderBtn.addEventListener("click", () => {
+  openDrawer("provider");
+  renderProviderDetail();
+});
+dom.closeDrawerBtn.addEventListener("click", () => dom.inspectorDrawer.classList.add("hidden"));
+
+bootstrap();

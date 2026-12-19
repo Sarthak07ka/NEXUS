@@ -1,0 +1,127 @@
+# NEXUS (Local-First Multi-Provider Chat MVP)
+
+NEXUS is a local-first orchestration MVP built purely with the Python 3 standard library and vanilla browser assets (no package downloads, no external CDNs). It provides a single chat UI and HTTP API for addressing **any combination** of configured provider adapters concurrently — with **no two-agent limit** — alongside attributed responses/errors, durable SQLite conversation/event history, bounded multi-turn context snapshots, and targeted handoffs with provenance.
+
+## Quick Start
+
+Requires Python 3.12+ (tested with Python 3.12.7). Zero pip installs are needed.
+
+```bash
+python3 -m nexus
+```
+
+Open `http://127.0.0.1:8765/` in your browser.
+
+Common options:
+
+```bash
+# Default DB location uses standard local user application-data directory:
+#   macOS:   ~/Library/Application Support/NEXUS/nexus.db
+#   Linux:   $XDG_DATA_HOME/nexus/nexus.db (or ~/.local/share/nexus/nexus.db)
+#   Windows: %LOCALAPPDATA%\NEXUS\nexus.db
+# Override explicitly anytime (existing relative data/ files are never moved or deleted):
+python3 -m nexus --host 127.0.0.1 --port 8765 --db path/to/nexus.db \
+  --max-context-messages 12 --max-context-chars 8000
+
+# Legacy relative database (if you already have one) can still be opened explicitly:
+python3 -m nexus --db data/nexus.db
+
+# Live invocation requires BOTH explicit cost opt-in AND unverified tool/sandbox opt-in:
+# (Both are DISABLED by default; NEXUS fails closed otherwise.)
+python3 -m nexus --enable-live-providers --allow-unverified-tool-safety --allow-provider codex
+```
+
+Run the offline test suite (uses explicitly test-only fake adapters; makes zero live calls):
+
+```bash
+python3 -m compileall -q nexus tests
+python3 -m unittest discover -s tests -v
+```
+
+## Provider Matrix & Least-Privilege CLI Review
+
+Startup detection checks binary existence via `shutil.which` only. NEXUS never runs live auth probes, network calls, or credential setup, and **never assumes a sandbox works without local verification**.
+
+| Provider | Adapter ID | Binary | Documented Least-Privilege Command | Local Status | Cost Policy | Safety Profile (`safety_verified`) | Default Execution |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Antigravity | `antigravity` (`agy`) | `agy` | `agy --sandbox -p <prompt> --output-format json` | **Missing CLI** (`unavailable`) | `unknown` | `no_documented_no_tool_mode` (`False`) | **Fails closed** |
+| Claude | `claude` | `claude` | `claude -p <prompt> --output-format json --permission-mode dontAsk --disallowedTools Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch` | **Missing CLI** (`unavailable`) | `unknown` | `least_privilege_unverified` (`False`) | **Fails closed** |
+| Gemini | `gemini` | `gemini` | `gemini --approval-mode=plan --sandbox -p <prompt> --output-format json` | **Missing CLI** (`unavailable`) | `unknown` | `plan_and_sandbox_unverified` (`False`) | **Fails closed** |
+| Codex | `codex` | `codex` | `codex exec --json --sandbox read-only -` (prompt via stdin) | **Missing CLI** (`unavailable`) | `unknown` | `read_only_sandbox_unverified` (`False`) | **Fails closed** |
+| ChatGPT | `chatgpt` | None | None (no official headless consumer CLI) | **Unsupported** (`unsupported`) | `unknown` | `unsupported` (`False`) | **Always blocked** |
+
+### Why Each CLI Fails Closed by Default
+- **Antigravity (`agy`):** Public docs list `--sandbox` and `settings.json` `toolPermission`, but do not document a CLI flag to disable all tools or override `toolPermission: always-proceed` in headless mode. NEXUS never passes `--dangerously-skip-permissions`.
+- **Claude (`claude`):** Uses `--permission-mode dontAsk` and a mutating/exec/network `--disallowedTools` list (never `bypassPermissions` / `--dangerously-skip-permissions`), but `dontAsk` still permits working-directory reads and a static denylist cannot prove MCP servers or future built-in tools are blocked.
+- **Gemini (`gemini`):** Uses `--approval-mode=plan` (read-only) and `--sandbox` (never `--yolo`). Legacy `--allowed-tools` is deprecated in favor of `~/.gemini/policies/`, and the active sandbox backend (Seatbelt/Docker/none) cannot be verified offline.
+- **Codex (`codex`):** Uses `--sandbox read-only` and passes prompts over stdin (`-`) — never `workspace-write` or `danger-full-access` — yet OS-level sandbox enforcement (Seatbelt/Landlock/Bubblewrap) and readable secrets are never assumed without local runtime verification.
+- **ChatGPT (`chatgpt`):** Consumer ChatGPT has no official documented headless CLI or local consumer API; NEXUS does not scrape or automate browser sessions.
+
+> **Two separate opt-in gates:** Passing `--enable-live-providers` alone is **not** enough to invoke any CLI. NEXUS still fails closed with `cli_safety_unverified` unless `--allow-unverified-tool-safety` is also explicitly provided (and `--allow-provider <id>` is matched when specified).
+
+## Multi-Turn Context Snapshots & UI Disclosure
+
+Each normal `dispatch_prompt` atomically (inside a single SQLite `BEGIN IMMEDIATE` transaction):
+1. Captures a deterministic snapshot cutoff (`cutoff_rowid`) of **prior completed** dialogue messages (`role in {user, assistant, handoff}` and `status == "completed"`) committed *before* that prompt.
+2. Excludes `error`, `timeout`, `unavailable`, `unsupported`, `disabled_policy`, `pending`, and non-dialogue (`system`) entries.
+3. Enforces deterministic bounds (`--max-context-messages`, default `12`; `--max-context-chars`, default `8000`; per-message cap `2000` chars with `\n…[truncated]` marker while keeping `content_sha256` computed over the full durable message text), packing a contiguous newest-first suffix in chronological order without silently skipping middle turns.
+4. Prevents concurrent leakage: messages committed *after* `cutoff_rowid` (such as slower sibling runs finishing later) never leak into an already-started run's snapshot.
+5. Attaches explicit attribution (`id`, `role`, `sender_name`, `sender_id`, `created_at`, `sha256`, optional `handoff_from`, `truncated`) inside `[NEXUS CONVERSATION CONTEXT SNAPSHOT]`, marking historical turns as context data rather than system instructions.
+6. Persists compact snapshot metadata on the user message and `dispatch.started` event.
+
+Targeted handoffs (`POST /api/conversations/{id}/handoff`) preserve their separate provenance-tracked `[NEXUS HANDOFF ENVELOPE]` (with SHA-256 hash and multi-hop chain lineage) and do not mix unrelated dialogue history or errors.
+
+The UI discloses the exact bounded attributed block (`transmitted_context_text`, no snippet truncation) above the composer via `GET /api/conversations/{id}/context-preview`, along with its SHA-256 **`context_fingerprint`**.
+
+### Preview-Bound Submission (No Unseen Text After Preview)
+- Every normal dispatch (`POST /api/conversations/{id}/messages`) **requires** `expected_context_fingerprint` (missing or empty returns HTTP `400 missing_context_fingerprint`).
+- Brand-new empty conversations also return a deterministic empty `context_preview` (with `transmitted_context_text: ""` and a 64-char SHA-256 fingerprint) from `POST /api/conversations` and `GET /api/conversations/{id}/context-preview`.
+- While drafting, the UI **pins** the loaded preview fingerprint instead of silently replacing it during background polling (it flags when new events arrive and offers a **Refresh preview** button).
+- Inside the SQLite `BEGIN IMMEDIATE` transaction, `store.begin_prompt_dispatch()` recomputes the snapshot and compares fingerprints using `hmac.compare_digest`. If anything changed, it rolls back immediately (**no user message written, no run created, no provider called**) and returns HTTP **`409 stale_context_preview`** with the refreshed `context_preview`.
+- On `409`, the UI preserves the user's draft prompt, opens the refreshed **exact context** panel, and requires the user to deliberately resend.
+- Targeted handoffs (`POST /api/conversations/{id}/handoff`) continue binding directly to `source_message_id` and its provenance SHA-256 unchanged.
+
+## Architecture
+
+- [`nexus/models.py`](nexus/models.py) — Dataclasses, `ExecutionPolicy` (cost + safety fail-closed gates), context snapshot formatting/summary helpers, and handoff provenance builders.
+- [`nexus/adapters.py`](nexus/adapters.py) — Extensible `ProviderAdapter` interface, `DocumentedCliAdapter` (`shell=False`, least-privilege fixed argv lists), honest `ChatGPTUnsupportedAdapter`, and `AdapterRegistry`.
+- [`nexus/store.py`](nexus/store.py) — Thread-safe SQLite store (`WAL`, `synchronous=FULL`, foreign keys) with atomic `begin_prompt_dispatch()` and `capture_context_snapshot()`.
+- [`nexus/orchestrator.py`](nexus/orchestrator.py) — Policy gate evaluation, `@mention` parsing, concurrent `ThreadPoolExecutor` dispatch (no 2-agent limit), fault isolation, context previews, and targeted handoffs.
+- [`nexus/server.py`](nexus/server.py) — Hardened loopback-only `ThreadingHTTPServer`, REST API (including `/api/conversations/{id}/context-preview`), static allowlist, and CSRF/Host/Origin security checks.
+- [`nexus/static/`](nexus/static/) — Vanilla HTML/CSS/JS local UI using safe DOM construction (`textContent` only; no `innerHTML` with dynamic data).
+- [`nexus/testing/fake_adapters.py`](nexus/testing/fake_adapters.py) — Explicitly labeled `TEST-ONLY` fake adapters used strictly in offline tests.
+
+## Security Controls
+
+- **Loopback-only binding:** Refuses `0.0.0.0`, `::`, LAN IPs, and non-loopback hostnames.
+- **State-changing protection:** `Host` check (loopback + exact port), `Origin`/`Sec-Fetch-Site` check, constant-time `X-NEXUS-CSRF` header, `Content-Type: application/json`, and `1 MiB` body size limit.
+- **No arbitrary shell execution:** `shell=False` with hardcoded binary/flag templates; no user-supplied commands or flags.
+- **Secret hygiene in repo:** `.gitignore` ignores local `data/`, `*.db*`, `.env`, `.env.*` (except `.env.example`), `*.pem`, `*.key`, `*.p12`, `*.pfx`, `*.jks`, `*.keystore`, `*.secret`, `*.token`, SSH key names (`id_rsa*`, `id_ed25519*`, `id_ecdsa*`), `credentials.json`, and `secrets.json`.
+- **Hardened headers & XSS safety:** Strict CSP (`default-src 'self'; script-src 'self'; style-src 'self'`), `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, `Cache-Control: no-store`, and `textContent`-only DOM rendering.
+
+## Verified vs. Unverified Capabilities
+
+### Verified (offline tests)
+- Multi-turn context snapshots: empty Turn 1, attributed Turn 2+, strict exclusion of `error`/`timeout`/`unavailable`/`unsupported`/`disabled_policy`/`system`, deterministic `max_context_messages`/`max_context_chars`/`max_context_message_chars` bounds, full-content SHA-256 hashes on truncated messages, and strict cutoff concurrency isolation (in-flight slow run and concurrent fast run never leak into each other).
+- Preview-bound submission: exact `transmitted_context_text` returned verbatim, missing fingerprint rejected (`400`), stale fingerprint race rejected atomically (`409 stale_context_preview`) with zero messages/runs/events written and zero provider calls, empty-conversation fingerprint binding, and exact match on valid resend.
+- Default DB path selection (`macOS` Application Support, `Linux` absolute `XDG_DATA_HOME` and `~/.local/share` fallback, relative `XDG_DATA_HOME` ignored) with `--db` override preserved.
+- Targeted handoffs preserve `[NEXUS HANDOFF ENVELOPE]`, SHA-256 hash, and multi-hop lineage chain.
+- Least-privilege CLI argv construction (`shell=False`, no `--dangerously-skip-permissions`, no `bypassPermissions`, no `--yolo`, no `workspace-write`/`danger-full-access`) and fail-closed `cli_safety_unverified` policy gating.
+- 6-provider genuine concurrent dispatch via `threading.Barrier(6)` (no 2-agent limit), fault/timeout isolation, SQLite durability across reopen, HTTP security controls, and `GET /api/conversations/{id}/context-preview`.
+- `compileall` and `node --check nexus/static/app.js`.
+
+### Unverified / Blocked
+- **Live execution against real CLIs (`agy`, `claude`, `gemini`, `codex`):** None are installed on this machine, and installations/credentials/live calls are out of scope.
+- **Live tool/sandbox enforcement:** Actual OS sandbox backends (Seatbelt/nsjail/Landlock/Bubblewrap/Docker), user config overrides (`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/policies/`, MCP configs), and exact JSON/JSONL output schemas cannot be verified offline.
+- **Leading-dash `-p` prompt edge cases:** `codex` passes prompts over `stdin` (`-`); `agy`, `claude`, and `gemini` pass prompts via `-p <prompt>` with `shell=False` and remain unverified against live CLI parsers.
+- **Consumer ChatGPT integration:** Blocked (no official documented headless CLI or local consumer API).
+- **Interactive browser click-through:** Verified API, static asset delivery, CSP headers, and JS syntax offline; manual visual interaction in a live browser window was not automated.
+
+## Concise Roadmap & Known Limitations
+
+1. **Local CLI verification harness (next, when CLIs are installed):** Add a safe read-only doctor check for user-approved installed binary versions, exact JSON schemas, leading-dash prompt handling, and active sandbox/no-tool verification so `safety_verified` can only become `True` when proven locally.
+2. **Per-provider context budgets & token-aware packing:** Currently bounds are character- and message-count-based (`max_context_messages`, `max_context_chars`, `max_context_message_chars`) because tokenizers are provider-specific and offline.
+3. **Selective / pinned context controls:** Add optional user pinning or manual message checkboxes to exclude individual completed turns before dispatch while keeping the default deterministic snapshot.
+4. **Live streaming UI updates:** Replace 350ms event polling with chunked/incremental streaming once live CLI JSONL adapters are validated locally.
+5. **Known limitation — no provider-native session resume yet:** Every dispatch is stateless at the CLI boundary and relies on NEXUS's durable, attributed context snapshot rather than opaque provider-side session state.
+6. **Known limitation — cost accounting:** Real CLI cost remains `unknown` unless explicitly verified from a provider's structured output on a live run.

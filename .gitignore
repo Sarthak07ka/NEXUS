@@ -1,0 +1,35 @@
+# Local NEXUS runtime data (legacy relative data/ and SQLite files)
+data/
+*.db
+*.db-wal
+*.db-shm
+
+# Environment files and secrets / key material
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+*.secret
+*.token
+id_rsa
+id_rsa.*
+id_ed25519
+id_ed25519.*
+id_ecdsa
+id_ecdsa.*
+credentials.json
+secrets.json
+
+# Python caches
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+
+# OS files
+.DS_Store
