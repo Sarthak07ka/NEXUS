@@ -303,6 +303,7 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/status":
             providers = self.server.orchestrator.list_providers()
+            local = next((p for p in providers if p["integration_kind"] == "apple_on_device"), None)
             readiness_counts: dict[str, int] = {}
             for p in providers:
                 overall = (p.get("readiness") or {}).get("overall_status", "not_ready")
@@ -316,6 +317,8 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     "bind_port": self.server.bind_port,
                     "loopback_only": True,
                     "live_execution_hard_disabled": True,
+                    "external_execution_hard_disabled": True,
+                    "apple_local_status": local["availability"] if local else "off",
                     "policy": self.server.policy.to_dict(),
                     "provider_count": len(providers),
                     "ready_provider_count": sum(1 for p in providers if (p.get("readiness") or {}).get("ready")),

@@ -10,6 +10,9 @@ from typing import Any
 
 from .adapters import AdapterRegistry
 from .models import (
+    APPLE_LOCAL_ID,
+    ASSIGNMENT_REQUIRED,
+    AVAILABILITY_LOCAL_UNAVAILABLE,
     AVAILABILITY_MISSING_CLI,
     AVAILABILITY_UNSUPPORTED,
     ExecutionPolicy,
@@ -184,7 +187,7 @@ class NexusOrchestrator:
     def _build_blocked_status(self, info: ProviderInfo, block_code: str | None) -> str:
         if info.availability == AVAILABILITY_UNSUPPORTED or block_code == "integration_unsupported":
             return STATUS_UNSUPPORTED
-        if info.availability == AVAILABILITY_MISSING_CLI or block_code == "cli_missing":
+        if info.availability in (AVAILABILITY_MISSING_CLI, AVAILABILITY_LOCAL_UNAVAILABLE) or block_code == "cli_missing":
             return STATUS_UNAVAILABLE
         return STATUS_DISABLED_POLICY
 
@@ -228,6 +231,14 @@ class NexusOrchestrator:
                 },
             )
         else:
+            is_local = info.id == APPLE_LOCAL_ID
+            metadata = dict(request_metadata or {})
+            if is_local:
+                metadata = {
+                    key: metadata[key]
+                    for key in ("assignment_fingerprint", "outgoing_prompt_sha256")
+                    if key in metadata
+                }
             request = ProviderRequest(
                 request_id=new_id("req"),
                 conversation_id=conversation_id,
@@ -235,9 +246,9 @@ class NexusOrchestrator:
                 prompt=prompt_text,
                 timeout_seconds=timeout_seconds,
                 kind=kind,
-                provenance=provenance,
-                context_messages=list(context_messages or []),
-                metadata=dict(request_metadata or {}),
+                provenance=None if is_local else provenance,
+                context_messages=[] if is_local else list(context_messages or []),
+                metadata=metadata,
             )
             t0 = time.monotonic()
             try:
@@ -249,7 +260,10 @@ class NexusOrchestrator:
                     status=STATUS_ERROR,
                     content="",
                     error_code="adapter_exception",
-                    error_message=f"{info.display_name} adapter raised an unexpected error: {exc}",
+                    error_message=(
+                        "The Apple on-device adapter raised an unexpected error."
+                        if is_local else f"{info.display_name} adapter raised an unexpected error: {exc}"
+                    ),
                     latency_ms=elapsed_ms,
                     cost_note=info.cost_note,
                 )
@@ -394,7 +408,7 @@ class NexusOrchestrator:
         effective_timeout = float(
             self.policy.default_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
-        if effective_timeout <= 0 or effective_timeout > 300:
+        if not 0 < effective_timeout <= 300:
             raise DispatchError("timeout_seconds must be between 0 and 300.")
 
         run = existing_run or self.store.create_dispatch_run(
@@ -480,10 +494,12 @@ class NexusOrchestrator:
         if not clean_fp:
             raise DispatchError("expected_context_fingerprint is required; refresh the context preview first.")
         resolved_targets = self.resolve_targets(targets, clean_prompt)
+        if APPLE_LOCAL_ID in resolved_targets:
+            raise DispatchError(ASSIGNMENT_REQUIRED)
         effective_timeout = float(
             self.policy.default_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
-        if effective_timeout <= 0 or effective_timeout > 300:
+        if not 0 < effective_timeout <= 300:
             raise DispatchError("timeout_seconds must be between 0 and 300.")
 
         try:
@@ -548,7 +564,7 @@ class NexusOrchestrator:
         effective_timeout = float(
             self.policy.default_timeout_seconds if timeout_seconds is None else timeout_seconds
         )
-        if effective_timeout <= 0 or effective_timeout > 300:
+        if not 0 < effective_timeout <= 300:
             raise DispatchError("timeout_seconds must be between 0 and 300.")
 
         try:
@@ -629,6 +645,8 @@ class NexusOrchestrator:
 
         clean_instruction = (instruction or "").strip()
         resolved_targets = self.resolve_targets(targets, clean_instruction)
+        if APPLE_LOCAL_ID in resolved_targets:
+            raise DispatchError(ASSIGNMENT_REQUIRED)
         provenance = build_provenance(
             source_msg,
             user_instruction=clean_instruction,

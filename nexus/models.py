@@ -54,12 +54,16 @@ def default_db_path(
 
 
 # Provider availability states (honest local inspection only; never implies live auth).
-AVAILABILITY_AVAILABLE = "available"       # Supported integration + binary found locally (auth still unverified)
+AVAILABILITY_AVAILABLE = "available"       # Local CLI found or on-device model available
 AVAILABILITY_MISSING_CLI = "missing_cli"   # Supported integration, but CLI binary not found on PATH
+AVAILABILITY_LOCAL_UNAVAILABLE = "local_unavailable"
 AVAILABILITY_UNSUPPORTED = "unsupported"   # No supported, documented headless integration exists
 
+APPLE_LOCAL_ID = "apple-local"
+ASSIGNMENT_REQUIRED = "Apple on-device inference requires Per-Agent Assignments and a verified exact preview."
+
 # Provider cost policies.
-COST_FREE_VERIFIED = "free_verified"       # Verified zero cost (reserved; none of the 5 real providers claim this)
+COST_FREE_VERIFIED = "free_verified"       # Verified absence of metered provider charges
 COST_TEST_ONLY = "test_only"               # Strictly local in-memory fake adapter used only in automated tests
 COST_UNKNOWN = "unknown"                   # Plan/billing depends on user account; not assumed zero cost
 COST_PAID_API = "paid_api"                 # Metered/paid API key usage
@@ -79,7 +83,7 @@ UNKNOWN_OR_PAID_COST_POLICIES = frozenset({COST_UNKNOWN, COST_PAID_API})
 LIVE_EXECUTION_HARD_DISABLED = True
 
 LIVE_EXECUTION_DISABLED_REASON = (
-    "Live provider execution is hard-disabled in this prototype because zero-additional-spend "
+    "External provider execution is hard-disabled in this prototype because zero-additional-spend "
     "(no-overage) behavior, auth/entitlement, and tool/workspace confinement are not verified. "
     "Prompt previews show outgoing text only and do NOT confine tools, file reads, network access, or costs."
 )
@@ -110,7 +114,7 @@ class ProviderInfo:
     documented_command: str | None
     binary_name: str | None
     binary_path: str | None
-    availability: str            # available | missing_cli | unsupported
+    availability: str            # available | missing_cli | unsupported | local_unavailable
     cost_policy: str             # free_verified | test_only | unknown | paid_api
     cost_note: str               # Honest explanation; never claims zero cost unless verified
     auth_verified: bool          # Always False unless explicitly verified locally (never live-probed here)
@@ -273,7 +277,7 @@ class ProviderResponse:
 
 @dataclass(frozen=True)
 class ExecutionPolicy:
-    """Server-side policy enforcing hard-disabled live execution in this prototype."""
+    """Allow verified on-device inference while keeping external execution hard-disabled."""
 
     allow_unknown_or_paid: bool = False
     allow_unverified_tool_safety: bool = False
@@ -320,8 +324,18 @@ class ExecutionPolicy:
                 f"Even if installed, live execution remains hard-disabled in this prototype.",
             )
 
-        # Fail closed unconditionally for every real provider — even if CLI is present
-        # or a caller tried to mutate policy attributes to bypass __post_init__.
+        if info.id == APPLE_LOCAL_ID and info.integration_kind == "apple_on_device":
+            if info.availability == AVAILABILITY_LOCAL_UNAVAILABLE:
+                return False, "local_model_unavailable", info.readiness["summary"]
+            if (
+                info.availability == AVAILABILITY_AVAILABLE
+                and info.cost_policy == COST_FREE_VERIFIED
+                and info.safety_profile == "on_device_no_tools"
+                and info.safety_verified
+            ):
+                return True, None, None
+
+        # Fail closed for external adapters regardless of CLI presence or legacy overrides.
         return (
             False,
             "live_execution_hard_disabled",
@@ -330,7 +344,7 @@ class ExecutionPolicy:
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "live_execution_hard_disabled": LIVE_EXECUTION_HARD_DISABLED,
+            "live_execution_hard_disabled": LIVE_EXECUTION_HARD_DISABLED,  # External providers.
             "allow_unknown_or_paid": False,
             "allow_unverified_tool_safety": False,
             "allowed_providers": sorted(self.allowed_providers),

@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import argparse
+from contextlib import ExitStack
 import sys
 
+from .adapters import build_default_registry
+from .apple_local import AppleLocalBuildError, build_apple_local_adapter
 from .models import ExecutionPolicy, LIVE_EXECUTION_DISABLED_REASON, default_db_path
-from .server import create_server, validate_loopback_host
+from .server import NexusHTTPServer, create_server, validate_loopback_host
 
 REMOVED_LIVE_OVERRIDE_FLAGS = (
     "--enable-live-providers",
@@ -18,9 +21,10 @@ REMOVED_LIVE_OVERRIDE_FLAGS = (
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m nexus",
+        allow_abbrev=False,
         description=(
             "Run the local-first NEXUS multi-provider orchestration server (loopback only). "
-            "Live provider execution is hard-disabled in this prototype."
+            "External provider execution is hard-disabled in this prototype."
         ),
     )
     parser.add_argument(
@@ -62,6 +66,11 @@ def build_parser() -> argparse.ArgumentParser:
         default=8000,
         help="Maximum total characters of prior completed context per normal dispatch (default: 8000).",
     )
+    parser.add_argument(
+        "--enable-apple-local",
+        action="store_true",
+        help="Build the bundled Swift helper and opt in to Apple on-device assignments.",
+    )
     return parser
 
 
@@ -97,11 +106,23 @@ def main(argv: list[str] | None = None) -> int:
         max_context_chars=max(0, int(args.max_context_chars)),
     )
 
-    server = create_server(host=host, port=args.port, db_path=args.db, policy=policy)
+    registry = build_default_registry()
+    with ExitStack() as resources:
+        if args.enable_apple_local:
+            try:
+                registry.register(resources.enter_context(build_apple_local_adapter()))
+            except AppleLocalBuildError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 2
+        server = create_server(host=host, port=args.port, db_path=args.db, registry=registry, policy=policy)
+        return serve(server)
+
+
+def serve(server: NexusHTTPServer) -> int:
     providers = server.orchestrator.list_providers()
     print(f"NEXUS listening on http://{server.bind_host}:{server.bind_port}/ (loopback only)")
     print(f"Database: {server.store.db_path}")
-    print("Live provider execution: HARD-DISABLED (no-overage cost & tool/workspace safety unverified)")
+    print("External provider execution: HARD-DISABLED (no-overage cost & tool/workspace safety unverified)")
     print("Providers (readiness):")
     for p in providers:
         readiness = p.get("readiness") or {}

@@ -153,6 +153,11 @@ async function apiRequest(url, options = {}) {
 
 function availabilityBadge(provider) {
   if (provider.is_test_only) return el("span", "badge badge-info", "TEST-ONLY FAKE");
+  if (provider.integration_kind === "apple_on_device") {
+    return provider.execution_enabled
+      ? el("span", "badge badge-ok", "On-device available")
+      : el("span", "badge badge-warn", "On-device unavailable");
+  }
   if (provider.availability === "available") return el("span", "badge badge-ok", "CLI found");
   if (provider.availability === "missing_cli") return el("span", "badge badge-warn", "CLI missing");
   return el("span", "badge badge-danger", "Unsupported");
@@ -171,8 +176,9 @@ function statusBadge(status) {
 function renderPolicyBanner() {
   if (!state.status) return;
   dom.policyBanner.className = "policy-banner";
+  const local = (state.status.apple_local_status || "off").replace("local_unavailable", "unavailable");
   dom.policyBanner.textContent =
-    `Loopback ${state.status.bind_host}:${state.status.bind_port} · Live provider execution HARD-DISABLED (no-overage cost & tool safety unverified). Prompt previews do NOT confine tools, file reads, network access, or costs.`;
+    `Loopback ${state.status.bind_host}:${state.status.bind_port} · External execution hard-disabled · Apple on-device: ${local} (Per-Agent Assignments only) · Two independent providers still unverified.`;
 }
 
 function renderProviders() {
@@ -194,20 +200,24 @@ function renderProviders() {
     const badges = el("div", "provider-badges");
     const readiness = provider.readiness || {};
     const overall = readiness.overall_status || "not_ready";
-    if (provider.is_test_only) {
+    if (provider.integration_kind === "apple_on_device") {
+      badges.appendChild(el("span", "badge badge-info", "Assignments only"));
+    } else if (provider.is_test_only) {
       badges.appendChild(el("span", "badge badge-info", "test-only"));
     } else if (overall === "unsupported") {
       badges.appendChild(el("span", "badge badge-danger", "unsupported"));
     } else {
       badges.appendChild(el("span", "badge badge-warn", "NOT READY"));
     }
-    if (provider.execution_enabled) {
-      badges.appendChild(el("span", "badge badge-info", "fake enabled"));
-    } else {
-      badges.appendChild(el("span", "badge badge-muted", "hard-disabled"));
-    }
-    if (!provider.auth_verified) {
-      badges.appendChild(el("span", "badge badge-muted", "auth/cost unverified"));
+    if (provider.integration_kind !== "apple_on_device") {
+      if (provider.execution_enabled) {
+        badges.appendChild(el("span", "badge badge-info", "fake enabled"));
+      } else {
+        badges.appendChild(el("span", "badge badge-muted", "hard-disabled"));
+      }
+      if (!provider.auth_verified) {
+        badges.appendChild(el("span", "badge badge-muted", "auth/cost unverified"));
+      }
     }
     card.appendChild(badges);
 
@@ -242,21 +252,25 @@ function renderProviderDetail() {
   head.appendChild(badgeRow);
   dom.providerDetailPanel.appendChild(head);
 
-  const cmdBlock = el("div", "detail-block");
-  cmdBlock.appendChild(el("div", "detail-label", "Documented command"));
-  cmdBlock.appendChild(el("div", "detail-mono", provider.documented_command || "None (unsupported integration)"));
-  cmdBlock.appendChild(el("div", "detail-label", "Detected binary path"));
-  cmdBlock.appendChild(el("div", "detail-mono", provider.binary_path || "Not found on PATH"));
-  dom.providerDetailPanel.appendChild(cmdBlock);
+  if (provider.integration_kind === "apple_on_device") {
+    head.appendChild(el("div", "", provider.safety_note));
+  } else {
+    const cmdBlock = el("div", "detail-block");
+    cmdBlock.appendChild(el("div", "detail-label", "Documented command"));
+    cmdBlock.appendChild(el("div", "detail-mono", provider.documented_command || "None (unsupported integration)"));
+    cmdBlock.appendChild(el("div", "detail-label", "Detected binary path"));
+    cmdBlock.appendChild(el("div", "detail-mono", provider.binary_path || "Not found on PATH"));
+    dom.providerDetailPanel.appendChild(cmdBlock);
 
-  const policyBlock = el("div", "detail-block");
-  policyBlock.appendChild(el("div", "detail-label", "Execution policy"));
-  policyBlock.appendChild(el("div", "", provider.execution_enabled ? "Allowed for TEST-ONLY fake adapter only." : `${provider.block_code}: ${provider.block_reason}`));
-  policyBlock.appendChild(el("div", "detail-label", "Preview caveat"));
-  policyBlock.appendChild(
-    el("div", "", "Prompt previews show outgoing text only and do NOT confine provider tools, file reads, network access, or costs.")
-  );
-  dom.providerDetailPanel.appendChild(policyBlock);
+    const policyBlock = el("div", "detail-block");
+    policyBlock.appendChild(el("div", "detail-label", "Execution policy"));
+    policyBlock.appendChild(el("div", "", provider.execution_enabled ? "Allowed for TEST-ONLY fake adapter only." : `${provider.block_code}: ${provider.block_reason}`));
+    policyBlock.appendChild(el("div", "detail-label", "Preview caveat"));
+    policyBlock.appendChild(
+      el("div", "", "Prompt previews show outgoing text only and do NOT confine provider tools, file reads, network access, or costs.")
+    );
+    dom.providerDetailPanel.appendChild(policyBlock);
+  }
 
   const readiness = provider.readiness || {};
   const checks = readiness.checks || {};
@@ -464,6 +478,10 @@ function renderResolvedTargetsHint() {
   if (!targets.length) {
     dom.resolvedTargetsHint.textContent =
       "Select 1 or more providers above (or type @provider) — no two-agent limit.";
+    return;
+  }
+  if ((state.dispatchMode !== "assignments" || state.handoffSource) && targets.includes("apple-local")) {
+    dom.resolvedTargetsHint.textContent = "Apple on-device requires Per-Agent Assignments and an exact preview.";
     return;
   }
   const names = targets.map((id) => {
@@ -1316,8 +1334,10 @@ async function bootstrap() {
     ]);
     state.status = status;
     state.providers = provData.providers || [];
-    // Default selection includes all registered providers so users can immediately see multi-provider dispatch.
-    state.selectedTargets = new Set(state.providers.map((p) => p.id));
+    // The local model requires an explicit selection in assignment mode.
+    state.selectedTargets = new Set(state.providers
+      .filter((p) => p.integration_kind !== "apple_on_device")
+      .map((p) => p.id));
     renderPolicyBanner();
     renderProviders();
     renderTargetChips();

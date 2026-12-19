@@ -1,8 +1,8 @@
 # NEXUS (Local-First Multi-Provider Chat MVP)
 
-**Prototype only: all real provider execution is hard-disabled. No real multi-agent acceptance test has passed.**
+**One optional Apple on-device model is available on supported Macs. External provider execution is hard-disabled. The two-provider acceptance test is still pending.**
 
-NEXUS is a local-first orchestration MVP built purely with the Python 3 standard library and vanilla browser assets (no package downloads, no external CDNs). It provides a single chat UI and HTTP API for addressing **any combination** of configured provider adapters concurrently — with **no two-agent limit** — alongside attributed responses/errors, durable SQLite conversation/event history, bounded multi-turn context snapshots, and targeted handoffs with provenance.
+NEXUS is a local-first orchestration MVP built with the Python 3 standard library and vanilla browser assets, with an optional Swift helper (no package downloads, no external CDNs). It provides a single chat UI and HTTP API for addressing **any combination** of configured provider adapters concurrently — with **no two-agent limit** — alongside attributed responses/errors, durable SQLite conversation/event history, bounded multi-turn context snapshots, and targeted handoffs with provenance.
 
 ## Quick Start
 
@@ -28,7 +28,7 @@ python3 -m nexus --host 127.0.0.1 --port 8765 --db path/to/nexus.db \
 # Legacy relative database (if you already have one) can still be opened explicitly:
 python3 -m nexus --db data/nexus.db
 
-# Live provider execution is HARD-DISABLED in this prototype.
+# External provider execution is hard-disabled in this prototype.
 # Passing --enable-live-providers, --allow-unverified-tool-safety, or --allow-provider
 # is explicitly rejected with exit code 2.
 ```
@@ -46,9 +46,25 @@ python3 -m compileall -q nexus tests
 python3 -m unittest discover -s tests -v
 ```
 
+## Optional Apple on-device model
+
+On an Apple Silicon Mac with macOS 26 or later, an already available Apple Intelligence model, and installed Apple Command Line Tools with a macOS 26 or later SDK, run:
+
+```bash
+python3 -m nexus --enable-apple-local
+```
+
+The flag builds the bundled `nexus/swift/NexusAppleLocal.swift` with the fixed Apple Command Line Tools installation under `/Library/Developer/CommandLineTools`. NEXUS uses a private temporary build directory and removes it when the server exits normally or startup fails. If compilation fails, startup exits with an error. A build that succeeds on a device where the model is unavailable is shown as unavailable. The Apple integration takes no executable path from flags, environment, or HTTP. This boundary assumes the project and installed system toolchain are trusted. It provides no protection against someone modifying the project itself.
+
+Select **Apple Foundation Models (on-device)** (`apple-local`) in **Per-Agent Assignments**, enter the task, and use **Preview exact outgoing** before sending. Shared Prompt and Handoff cannot invoke Apple. Both existing assignment fingerprints must match. NEXUS pipes only the exact previewed UTF-8 text to a fresh `LanguageModelSession` using `SystemLanguageModel.default`, with no tools, workspace context, or cloud fallback. Completed prior messages can appear in that text when the preview discloses them. [Apple SystemLanguageModel documentation](https://developer.apple.com/documentation/foundationmodels/systemlanguagemodel)
+
+The helper accepts up to 12,000 UTF-8 input bytes, generates at most 256 tokens, and returns up to 8,192 UTF-8 output bytes. Oversized input is rejected without truncation. The model can still reject requests that exceed its token context window. The separate availability check has a two-second timeout, and inference uses the requested timeout capped at 60 seconds. Each server runs at most one Apple inference at a time and reports overlapping requests as busy. The result is attributed to Apple and stored in the conversation like other successful replies. It uses no metered provider API or account.
+
+This is one model. ChatGPT, Codex, Antigravity, Gemini, and Claude have no connected execution path. The outstanding acceptance test needs two independently connected real providers, each with verified no-overage cost and tool/workspace confinement. Both must complete distinct assignments in one shared conversation, with attributed replies and verified per-target prompt isolation. Multiple roles using Apple's model and offline fakes cannot satisfy that test.
+
 ## Provider Matrix & Least-Privilege CLI Review
 
-Startup detection checks binary existence via `shutil.which` only. NEXUS never runs live auth probes, network calls, or credential setup, and **never assumes a sandbox works without local verification**.
+External CLI detection checks binary existence via `shutil.which` only. NEXUS never runs live auth probes, network calls, or credential setup, and **never assumes a sandbox works without local verification**.
 
 | Provider | Adapter ID | Binary | Unverified, unused command template | Local Status | Cost Policy | Safety Profile (`safety_verified`) | Execution |
 | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -65,21 +81,21 @@ Startup detection checks binary existence via `shutil.which` only. NEXUS never r
 - **Codex (`codex`):** The unused template specifies `--sandbox read-only` and specifies prompt input over stdin (`-`) — never `workspace-write` or `danger-full-access` — yet OS-level sandbox enforcement (Seatbelt/Landlock/Bubblewrap) and readable secrets are never assumed without local runtime verification.
 - **ChatGPT (`chatgpt`):** Consumer ChatGPT has no official documented headless CLI or local consumer API; NEXUS does not scrape or automate browser sessions.
 
-> **Hard-disabled live execution (no bypass flags):** Live provider execution is unconditionally hard-disabled across **every** production path in this prototype:
+> **Hard-disabled live execution (no bypass flags):** External provider execution remains hard-disabled across all production paths:
 > 1. CLI flags `--enable-live-providers`, `--allow-unverified-tool-safety`, and `--allow-provider` are rejected (`exit 2`).
-> 2. `ExecutionPolicy(allow_unknown_or_paid=True)` and `ExecutionPolicy(allow_unverified_tool_safety=True)` raise `ValueError`, and `evaluate()` still refuses every non-test-only adapter with `live_execution_hard_disabled` even if mutated directly.
+> 2. `ExecutionPolicy(allow_unknown_or_paid=True)` and `ExecutionPolicy(allow_unverified_tool_safety=True)` raise `ValueError`, and `evaluate()` still refuses external CLI execution with `live_execution_hard_disabled` even if mutated directly.
 > 3. `DocumentedCliAdapter.invoke()` refuses before spawning any subprocess (`live_execution_hard_disabled`, `subprocess_spawned: false`).
 > 4. Prompt and assignment previews disclose outgoing text only — they do **not** confine provider tools, file reads, network access, or costs.
 
 ### Provider Readiness Breakdown (No Private Account Details)
-Every provider exposes a structured `readiness` object in `GET /api/providers` and in the UI **Provider Info** drawer with five independent checks:
+Every external provider exposes a structured `readiness` object in `GET /api/providers` and in the UI **Provider Info** drawer with five independent checks:
 - `supported_interface` (`documented_unverified`, `unsupported`, or `test_only`)
 - `installation` (`binary_found_unverified`, `binary_missing`, `not_applicable`, or `test_only`)
 - `auth_and_entitlement` (`unverified` — no live probe; no private account details stored)
 - `no_overage_cost_guarantee` (`unverified` — zero additional spend cannot be guaranteed yet)
 - `tool_and_workspace_scope` (documented safety profile, `verified: false`, plus preview confinement caveat)
 
-All five real providers report `ready: false` and `live_invocation_allowed: false`. Consumer ChatGPT UI is explicitly `unsupported`.
+All five external providers report `ready: false` and `live_invocation_allowed: false`. Consumer ChatGPT UI is explicitly `unsupported`.
 
 ## Multi-Turn Context Snapshots & UI Disclosure
 
@@ -157,16 +173,21 @@ The **Workspace Plan** drawer tab (`POST /api/workspace/inspect-and-plan`, prote
 - Preview-bound submission: exact `transmitted_context_text` returned verbatim, missing fingerprint rejected (`400`), stale fingerprint race rejected atomically (`409 stale_context_preview`) with zero messages/runs/events written and zero provider calls, empty-conversation fingerprint binding, and exact match on valid resend.
 - Default DB path selection (`macOS` Application Support, `Linux` absolute `XDG_DATA_HOME` and `~/.local/share` fallback, relative `XDG_DATA_HOME` ignored) with `--db` override preserved.
 - Per-agent assignments: 4-provider concurrent dispatch via `threading.Barrier(4)`, byte-for-byte outgoing match against preview, strict zero cross-leak of sibling new assignments, switching target subsets across turns inside one shared conversation, validation of empty/whitespace/unknown/alias-collision/non-string payloads, CSRF + default-registry safety blocking, and `409 stale_assignment_preview` races (both assignment tampering and concurrent history change) with zero writes or provider calls.
-- Read-only Git workspace inspection & planning (temporary repositories only): repo root/HEAD/unborn/detached/bare/subdirectory resolution, symlink disclosure and broken symlink rejection, invalid/relative/non-repo paths, missing `git`, timeout and `OSError` handling, minimal sanitized allowlist env blocking hostile inherited `GIT_*` vars, benign clean-filter sentinel regression proving `git status` is NOT invoked and filter code/writes do NOT run on same-size changed files, working-tree state reported honestly as `unknown_not_inspected` (`clean: null`, `plan_ready_for_future_review: false`), `.gitmodules` stat-only unchecked warning, zero `.git/index`/HEAD/branch/worktree side effects, zero file contents or filenames returned, `GET /api/workspace/inspect-and-plan` rejected (`404`) even with a JSON body, `POST` CSRF/Origin protection, and all real providers remaining disabled.
+- Read-only Git workspace inspection & planning (temporary repositories only): repo root/HEAD/unborn/detached/bare/subdirectory resolution, symlink disclosure and broken symlink rejection, invalid/relative/non-repo paths, missing `git`, timeout and `OSError` handling, minimal sanitized allowlist env blocking hostile inherited `GIT_*` vars, benign clean-filter sentinel regression proving `git status` is NOT invoked and filter code/writes do NOT run on same-size changed files, working-tree state reported honestly as `unknown_not_inspected` (`clean: null`, `plan_ready_for_future_review: false`), `.gitmodules` stat-only unchecked warning, zero `.git/index`/HEAD/branch/worktree side effects, zero file contents or filenames returned, `GET /api/workspace/inspect-and-plan` rejected (`404`) even with a JSON body, `POST` CSRF/Origin protection, and all external providers remaining disabled.
 - Targeted handoffs preserve `[NEXUS HANDOFF ENVELOPE]`, SHA-256 hash, and multi-hop lineage chain.
 - Least-privilege CLI command builders and output parsers (`shell=False`, no `--dangerously-skip-permissions`, no `bypassPermissions`, no `--yolo`, no `workspace-write`/`danger-full-access`) unit-tested directly without spawning subprocesses.
 - Hard-disabled production execution verified with benign sentinel executables on a temporary `PATH`: CLI flags (`--enable-live-providers`, `--allow-unverified-tool-safety`, `--allow-provider`) rejected (`exit 2`), permissive `ExecutionPolicy` construction rejected and attribute-mutation bypass refused, direct `Adapter.invoke()` refused before spawning, and HTTP shared-prompt + assignment dispatch refused (`live_execution_hard_disabled` / `unsupported`) with zero sentinel markers created.
-- Provider-readiness 5-check breakdown exposed on `/api/status` and `/api/providers` (`ready: false`, `live_invocation_allowed: false`, zero private account details).
+- External provider-readiness 5-check breakdown exposed on `/api/status` and `/api/providers` (`ready: false`, `live_invocation_allowed: false`, zero private account details).
 - 6-provider genuine concurrent dispatch via `threading.Barrier(6)` (no 2-agent limit), fault/timeout isolation, SQLite durability across reopen, HTTP security controls, and `GET /api/conversations/{id}/context-preview`.
+- Apple routing, stale rejection, sanitized helper I/O, failure handling, non-leakage, concurrency and build-boundary checks use injected offline fakes.
 - `compileall` and `node --check nexus/static/app.js`.
 
+### On-device smoke test
+
+A synthetic assignment through NEXUS asked Apple’s on-device model for the digit representing 2 + 2. The attributed response was `4`. This exercised one real local provider.
+
 ### Unverified / Blocked
-- **Live execution against real CLIs (`agy`, `claude`, `gemini`, `codex`):** None are installed on this machine, and installations/credentials/live calls are out of scope.
+- **Live execution against real CLIs (`agy`, `claude`, `gemini`, `codex`):** None were found on the development PATH at the time of testing, and installations/credentials/live calls are out of scope.
 - **Live tool/sandbox enforcement:** Actual OS sandbox backends (Seatbelt/nsjail/Landlock/Bubblewrap/Docker), user config overrides (`~/.gemini/antigravity-cli/settings.json`, `~/.gemini/policies/`, MCP configs), and exact JSON/JSONL output schemas cannot be verified offline.
 - **Leading-dash `-p` prompt edge cases:** `codex` passes prompts over `stdin` (`-`); `agy`, `claude`, and `gemini` pass prompts via `-p <prompt>` with `shell=False` and remain unverified against live CLI parsers.
 - **Consumer ChatGPT integration:** Blocked (no official documented headless CLI or local consumer API).
