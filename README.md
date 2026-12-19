@@ -1,5 +1,7 @@
 # NEXUS (Local-First Multi-Provider Chat MVP)
 
+**Prototype only: all real provider execution is hard-disabled. No real multi-agent acceptance test has passed.**
+
 NEXUS is a local-first orchestration MVP built purely with the Python 3 standard library and vanilla browser assets (no package downloads, no external CDNs). It provides a single chat UI and HTTP API for addressing **any combination** of configured provider adapters concurrently — with **no two-agent limit** — alongside attributed responses/errors, durable SQLite conversation/event history, bounded multi-turn context snapshots, and targeted handoffs with provenance.
 
 ## Quick Start
@@ -26,9 +28,9 @@ python3 -m nexus --host 127.0.0.1 --port 8765 --db path/to/nexus.db \
 # Legacy relative database (if you already have one) can still be opened explicitly:
 python3 -m nexus --db data/nexus.db
 
-# Live invocation requires BOTH explicit cost opt-in AND unverified tool/sandbox opt-in:
-# (Both are DISABLED by default; NEXUS fails closed otherwise.)
-python3 -m nexus --enable-live-providers --allow-unverified-tool-safety --allow-provider codex
+# Live provider execution is HARD-DISABLED in this prototype.
+# Passing --enable-live-providers, --allow-unverified-tool-safety, or --allow-provider
+# is explicitly rejected with exit code 2.
 ```
 
 Run the offline test suite (uses explicitly test-only fake adapters; makes zero live calls):
@@ -42,22 +44,36 @@ python3 -m unittest discover -s tests -v
 
 Startup detection checks binary existence via `shutil.which` only. NEXUS never runs live auth probes, network calls, or credential setup, and **never assumes a sandbox works without local verification**.
 
-| Provider | Adapter ID | Binary | Documented Least-Privilege Command | Local Status | Cost Policy | Safety Profile (`safety_verified`) | Default Execution |
+| Provider | Adapter ID | Binary | Unverified, unused command template | Local Status | Cost Policy | Safety Profile (`safety_verified`) | Execution |
 | --- | --- | --- | --- | --- | --- | --- | --- |
-| Antigravity | `antigravity` (`agy`) | `agy` | `agy --sandbox -p <prompt> --output-format json` | **Missing CLI** (`unavailable`) | `unknown` | `no_documented_no_tool_mode` (`False`) | **Fails closed** |
-| Claude | `claude` | `claude` | `claude -p <prompt> --output-format json --permission-mode dontAsk --disallowedTools Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch` | **Missing CLI** (`unavailable`) | `unknown` | `least_privilege_unverified` (`False`) | **Fails closed** |
-| Gemini | `gemini` | `gemini` | `gemini --approval-mode=plan --sandbox -p <prompt> --output-format json` | **Missing CLI** (`unavailable`) | `unknown` | `plan_and_sandbox_unverified` (`False`) | **Fails closed** |
-| Codex | `codex` | `codex` | `codex exec --json --sandbox read-only -` (prompt via stdin) | **Missing CLI** (`unavailable`) | `unknown` | `read_only_sandbox_unverified` (`False`) | **Fails closed** |
+| Antigravity | `antigravity` (`agy`) | `agy` | `agy --sandbox -p <prompt> --output-format json` | **Missing CLI** (`unavailable`) | `unknown` | `no_documented_no_tool_mode` (`False`) | **Hard-disabled** |
+| Claude | `claude` | `claude` | `claude -p <prompt> --output-format json --permission-mode dontAsk --disallowedTools Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch` | **Missing CLI** (`unavailable`) | `unknown` | `least_privilege_unverified` (`False`) | **Hard-disabled** |
+| Gemini | `gemini` | `gemini` | `gemini --approval-mode=plan --sandbox -p <prompt> --output-format json` | **Missing CLI** (`unavailable`) | `unknown` | `plan_and_sandbox_unverified` (`False`) | **Hard-disabled** |
+| Codex | `codex` | `codex` | `codex exec --json --sandbox read-only -` (prompt via stdin) | **Missing CLI** (`unavailable`) | `unknown` | `read_only_sandbox_unverified` (`False`) | **Hard-disabled** |
 | ChatGPT | `chatgpt` | None | None (no official headless consumer CLI) | **Unsupported** (`unsupported`) | `unknown` | `unsupported` (`False`) | **Always blocked** |
 
-### Why Each CLI Fails Closed by Default
-- **Antigravity (`agy`):** Public docs list `--sandbox` and `settings.json` `toolPermission`, but do not document a CLI flag to disable all tools or override `toolPermission: always-proceed` in headless mode. NEXUS never passes `--dangerously-skip-permissions`.
-- **Claude (`claude`):** Uses `--permission-mode dontAsk` and a mutating/exec/network `--disallowedTools` list (never `bypassPermissions` / `--dangerously-skip-permissions`), but `dontAsk` still permits working-directory reads and a static denylist cannot prove MCP servers or future built-in tools are blocked.
-- **Gemini (`gemini`):** Uses `--approval-mode=plan` (read-only) and `--sandbox` (never `--yolo`). Legacy `--allowed-tools` is deprecated in favor of `~/.gemini/policies/`, and the active sandbox backend (Seatbelt/Docker/none) cannot be verified offline.
-- **Codex (`codex`):** Uses `--sandbox read-only` and passes prompts over stdin (`-`) — never `workspace-write` or `danger-full-access` — yet OS-level sandbox enforcement (Seatbelt/Landlock/Bubblewrap) and readable secrets are never assumed without local runtime verification.
+### Why Live CLI Execution Is Hard-Disabled
+- **Antigravity (`agy`):** Public docs list `--sandbox` and `settings.json` `toolPermission`, but do not document a CLI flag to disable all tools or override `toolPermission: always-proceed` in headless mode. The unused template omits `--dangerously-skip-permissions`.
+- **Claude (`claude`):** The unused template specifies `--permission-mode dontAsk` and a mutating/exec/network `--disallowedTools` list (never `bypassPermissions` / `--dangerously-skip-permissions`), but `dontAsk` still permits working-directory reads and a static denylist cannot prove MCP servers or future built-in tools are blocked.
+- **Gemini (`gemini`):** The unused template specifies `--approval-mode=plan` (read-only) and `--sandbox` (never `--yolo`). Legacy `--allowed-tools` is deprecated in favor of `~/.gemini/policies/`, and the active sandbox backend (Seatbelt/Docker/none) cannot be verified offline.
+- **Codex (`codex`):** The unused template specifies `--sandbox read-only` and specifies prompt input over stdin (`-`) — never `workspace-write` or `danger-full-access` — yet OS-level sandbox enforcement (Seatbelt/Landlock/Bubblewrap) and readable secrets are never assumed without local runtime verification.
 - **ChatGPT (`chatgpt`):** Consumer ChatGPT has no official documented headless CLI or local consumer API; NEXUS does not scrape or automate browser sessions.
 
-> **Two separate opt-in gates:** Passing `--enable-live-providers` alone is **not** enough to invoke any CLI. NEXUS still fails closed with `cli_safety_unverified` unless `--allow-unverified-tool-safety` is also explicitly provided (and `--allow-provider <id>` is matched when specified).
+> **Hard-disabled live execution (no bypass flags):** Live provider execution is unconditionally hard-disabled across **every** production path in this prototype:
+> 1. CLI flags `--enable-live-providers`, `--allow-unverified-tool-safety`, and `--allow-provider` are rejected (`exit 2`).
+> 2. `ExecutionPolicy(allow_unknown_or_paid=True)` and `ExecutionPolicy(allow_unverified_tool_safety=True)` raise `ValueError`, and `evaluate()` still refuses every non-test-only adapter with `live_execution_hard_disabled` even if mutated directly.
+> 3. `DocumentedCliAdapter.invoke()` refuses before spawning any subprocess (`live_execution_hard_disabled`, `subprocess_spawned: false`).
+> 4. Prompt and assignment previews disclose outgoing text only — they do **not** confine provider tools, file reads, network access, or costs.
+
+### Provider Readiness Breakdown (No Private Account Details)
+Every provider exposes a structured `readiness` object in `GET /api/providers` and in the UI **Provider Info** drawer with five independent checks:
+- `supported_interface` (`documented_unverified`, `unsupported`, or `test_only`)
+- `installation` (`binary_found_unverified`, `binary_missing`, `not_applicable`, or `test_only`)
+- `auth_and_entitlement` (`unverified` — no live probe; no private account details stored)
+- `no_overage_cost_guarantee` (`unverified` — zero additional spend cannot be guaranteed yet)
+- `tool_and_workspace_scope` (documented safety profile, `verified: false`, plus preview confinement caveat)
+
+All five real providers report `ready: false` and `live_invocation_allowed: false`. Consumer ChatGPT UI is explicitly `unsupported`.
 
 ## Multi-Turn Context Snapshots & UI Disclosure
 
@@ -95,7 +111,7 @@ Alongside **Shared Prompt** mode, NEXUS supports **Per-Agent Assignments** so yo
 - **Validation & attribution:** Empty dicts, whitespace-only tasks, unknown targets, alias collisions (e.g., `antigravity` and `agy` together), and non-string values are rejected (`400`). Completed trigger messages render each target's assigned task individually with its own SHA-256 badge, and replies remain attributed to their provider and run.
 - **Honest limitations:**
   - Assignments are stored together in one shared conversation timeline; if a task contains sensitive text you never want other agents to see in future turns, use a separate conversation manually (there is no automatic private per-agent history isolation across later turns yet).
-  - Same offline limitations apply: real CLIs (`agy`, `claude`, `gemini`, `codex`) were not found on the development PATH during offline review, live execution fails closed by default (`policy_disabled_by_default` and `cli_safety_unverified`), and ChatGPT remains `unsupported`.
+  - Same offline limitations apply: real CLIs (`agy`, `claude`, `gemini`, `codex`) were not found on the development PATH during offline review, live execution is hard-disabled (or reports a missing CLI first), and ChatGPT remains `unsupported`.
 
 ## Read-Only Git Workspace Inspection & Isolation Plan (Planning Only)
 
@@ -137,7 +153,9 @@ The **Workspace Plan** drawer tab (`POST /api/workspace/inspect-and-plan`, prote
 - Per-agent assignments: 4-provider concurrent dispatch via `threading.Barrier(4)`, byte-for-byte outgoing match against preview, strict zero cross-leak of sibling new assignments, switching target subsets across turns inside one shared conversation, validation of empty/whitespace/unknown/alias-collision/non-string payloads, CSRF + default-registry safety blocking, and `409 stale_assignment_preview` races (both assignment tampering and concurrent history change) with zero writes or provider calls.
 - Read-only Git workspace inspection & planning (temporary repositories only): repo root/HEAD/unborn/detached/bare/subdirectory resolution, symlink disclosure and broken symlink rejection, invalid/relative/non-repo paths, missing `git`, timeout and `OSError` handling, minimal sanitized allowlist env blocking hostile inherited `GIT_*` vars, benign clean-filter sentinel regression proving `git status` is NOT invoked and filter code/writes do NOT run on same-size changed files, working-tree state reported honestly as `unknown_not_inspected` (`clean: null`, `plan_ready_for_future_review: false`), `.gitmodules` stat-only unchecked warning, zero `.git/index`/HEAD/branch/worktree side effects, zero file contents or filenames returned, `GET /api/workspace/inspect-and-plan` rejected (`404`) even with a JSON body, `POST` CSRF/Origin protection, and all real providers remaining disabled.
 - Targeted handoffs preserve `[NEXUS HANDOFF ENVELOPE]`, SHA-256 hash, and multi-hop lineage chain.
-- Least-privilege CLI argv construction (`shell=False`, no `--dangerously-skip-permissions`, no `bypassPermissions`, no `--yolo`, no `workspace-write`/`danger-full-access`) and fail-closed `cli_safety_unverified` policy gating.
+- Least-privilege CLI command builders and output parsers (`shell=False`, no `--dangerously-skip-permissions`, no `bypassPermissions`, no `--yolo`, no `workspace-write`/`danger-full-access`) unit-tested directly without spawning subprocesses.
+- Hard-disabled production execution verified with benign sentinel executables on a temporary `PATH`: CLI flags (`--enable-live-providers`, `--allow-unverified-tool-safety`, `--allow-provider`) rejected (`exit 2`), permissive `ExecutionPolicy` construction rejected and attribute-mutation bypass refused, direct `Adapter.invoke()` refused before spawning, and HTTP shared-prompt + assignment dispatch refused (`live_execution_hard_disabled` / `unsupported`) with zero sentinel markers created.
+- Provider-readiness 5-check breakdown exposed on `/api/status` and `/api/providers` (`ready: false`, `live_invocation_allowed: false`, zero private account details).
 - 6-provider genuine concurrent dispatch via `threading.Barrier(6)` (no 2-agent limit), fault/timeout isolation, SQLite durability across reopen, HTTP security controls, and `GET /api/conversations/{id}/context-preview`.
 - `compileall` and `node --check nexus/static/app.js`.
 
@@ -150,8 +168,8 @@ The **Workspace Plan** drawer tab (`POST /api/workspace/inspect-and-plan`, prote
 
 ## Concise Roadmap & Known Limitations
 
-1. **Future explicit opt-in worktree execution (not built yet):** Any future creation/cleanup of Git worktrees must remain a separate, explicitly confirmed write flow with clear rollback/cleanup controls, dirty-tree handling, and external OS/container sandboxing (since worktrees are not a security or confidentiality boundary).
-2. **Local CLI verification harness (when CLIs are installed):** Add a safe read-only doctor check for user-approved installed binary versions, exact JSON schemas, leading-dash prompt handling, and active sandbox/no-tool verification so `safety_verified` can only become `True` when proven locally.
+1. **Provider readiness verification (prerequisite before any live enablement):** Verify installation, auth/entitlement, **no-overage / zero-additional-spend guarantees**, exact output schemas, leading-dash prompt handling, and enforced tool/workspace confinement on user-approved environments before reintroducing any live execution gate.
+2. **Future explicit opt-in worktree execution (not built yet):** Any future creation/cleanup of Git worktrees must remain a separate, explicitly confirmed write flow with clear rollback/cleanup controls, dirty-tree handling, and external OS/container sandboxing (since worktrees are not a security or confidentiality boundary).
 3. **Per-provider context budgets & token-aware packing:** Currently bounds are character- and message-count-based (`max_context_messages`, `max_context_chars`, `max_context_message_chars`) because tokenizers are provider-specific and offline.
 4. **Selective / pinned context controls:** Add optional user pinning or manual message checkboxes to exclude individual completed turns (or keep per-agent assignment history private across later turns) while keeping the default deterministic snapshot.
 5. **Live streaming UI updates:** Replace 350ms event polling with chunked/incremental streaming once live CLI JSONL adapters are validated locally.

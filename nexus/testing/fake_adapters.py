@@ -22,6 +22,7 @@ from ..models import (
     STATUS_COMPLETED,
     STATUS_ERROR,
     STATUS_TIMEOUT,
+    build_provider_readiness,
 )
 
 
@@ -71,6 +72,13 @@ class TestOnlyFakeAdapter(ProviderAdapter):
             supports_json_output=True,
             limitations=["TEST-ONLY fake adapter; never enabled in production/default runtime."],
             is_test_only=True,
+            readiness=build_provider_readiness(
+                availability=AVAILABILITY_AVAILABLE,
+                supports_headless=True,
+                safety_profile="test_only",
+                safety_note="Test-only in-memory fake adapter.",
+                is_test_only=True,
+            ),
         )
 
     def invoke(self, request: ProviderRequest) -> ProviderResponse:

@@ -5,9 +5,9 @@ Important honesty & safety guarantees:
   live auth probes, network calls, or external commands during discovery.
 - auth_verified is always False because NEXUS does not probe or manage credentials.
 - No adapter claims zero cost unless verified; all 5 real providers default to
-  cost_policy="unknown" and remain disabled by default in ExecutionPolicy.
-- Subprocess invocations strictly use shell=False with fixed hardcoded argv lists
-  and never accept arbitrary commands or CLI flags from users.
+  cost_policy="unknown" and are hard-disabled in ExecutionPolicy.
+- Production CLI adapters refuse before spawning a subprocess; retained
+  command templates are unused and are not a verified safety boundary.
 """
 
 from __future__ import annotations
@@ -16,7 +16,6 @@ from abc import ABC, abstractmethod
 import json
 import shutil
 import subprocess
-import time
 from typing import Any, Callable
 
 from .models import (
@@ -24,14 +23,13 @@ from .models import (
     AVAILABILITY_MISSING_CLI,
     AVAILABILITY_UNSUPPORTED,
     COST_UNKNOWN,
+    LIVE_EXECUTION_DISABLED_REASON,
     ProviderInfo,
     ProviderRequest,
     ProviderResponse,
-    STATUS_COMPLETED,
-    STATUS_ERROR,
-    STATUS_TIMEOUT,
-    STATUS_UNAVAILABLE,
+    STATUS_DISABLED_POLICY,
     STATUS_UNSUPPORTED,
+    build_provider_readiness,
 )
 
 SubprocessRunner = Callable[..., subprocess.CompletedProcess[str]]
@@ -89,6 +87,15 @@ class DocumentedCliAdapter(ProviderAdapter):
     def probe(self) -> ProviderInfo:
         binary_path = self._resolve_binary()
         availability = AVAILABILITY_AVAILABLE if binary_path else AVAILABILITY_MISSING_CLI
+        readiness = build_provider_readiness(
+            availability=availability,
+            supports_headless=True,
+            safety_profile=self.safety_profile,
+            safety_note=self.safety_note,
+            is_test_only=False,
+            binary_name=self.binary_name,
+            binary_path=binary_path,
+        )
         return ProviderInfo(
             id=self.provider_id,
             display_name=self.display_name,
@@ -110,6 +117,7 @@ class DocumentedCliAdapter(ProviderAdapter):
             safety_profile=self.safety_profile,
             safety_verified=self.safety_verified,
             safety_note=self.safety_note,
+            readiness=readiness,
         )
 
     @abstractmethod
@@ -121,103 +129,21 @@ class DocumentedCliAdapter(ProviderAdapter):
         """Parse CLI stdout/stderr into (content_text, model_or_none, metadata_dict)."""
 
     def invoke(self, request: ProviderRequest) -> ProviderResponse:
-        binary_path = self._resolve_binary()
-        if not binary_path:
-            return ProviderResponse(
-                provider_id=self.provider_id,
-                status=STATUS_UNAVAILABLE,
-                error_code="cli_missing",
-                error_message=f"Required CLI binary '{self.binary_name}' was not found on PATH.",
-                latency_ms=0,
-                cost_note=self.cost_note,
-            )
-
-        argv, stdin_text = self.build_command(binary_path, request.prompt)
-        started = time.monotonic()
-        try:
-            proc = self._runner(
-                argv,
-                input=stdin_text,
-                capture_output=True,
-                text=True,
-                timeout=request.timeout_seconds,
-                shell=False,
-                check=False,
-            )
-        except subprocess.TimeoutExpired:
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            return ProviderResponse(
-                provider_id=self.provider_id,
-                status=STATUS_TIMEOUT,
-                error_code="timeout",
-                error_message=(
-                    f"{self.display_name} CLI timed out after {request.timeout_seconds:.1f}s."
-                ),
-                latency_ms=elapsed_ms,
-                cost_note=self.cost_note,
-            )
-        except FileNotFoundError:
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            return ProviderResponse(
-                provider_id=self.provider_id,
-                status=STATUS_UNAVAILABLE,
-                error_code="cli_missing",
-                error_message=f"CLI binary '{binary_path}' could not be executed (not found).",
-                latency_ms=elapsed_ms,
-                cost_note=self.cost_note,
-            )
-        except OSError as exc:
-            elapsed_ms = int((time.monotonic() - started) * 1000)
-            return ProviderResponse(
-                provider_id=self.provider_id,
-                status=STATUS_ERROR,
-                error_code="cli_os_error",
-                error_message=f"Failed to start {self.display_name} CLI: {exc}",
-                latency_ms=elapsed_ms,
-                cost_note=self.cost_note,
-            )
-
-        elapsed_ms = int((time.monotonic() - started) * 1000)
-        stdout = (proc.stdout or "").strip()
-        stderr = (proc.stderr or "").strip()
-
-        if proc.returncode != 0:
-            detail = stderr or stdout or f"Exited with status {proc.returncode}."
-            return ProviderResponse(
-                provider_id=self.provider_id,
-                status=STATUS_ERROR,
-                error_code=f"exit_{proc.returncode}",
-                error_message=f"{self.display_name} CLI failed (exit {proc.returncode}): {detail[:1200]}",
-                latency_ms=elapsed_ms,
-                cost_note=self.cost_note,
-                raw_metadata={"returncode": proc.returncode, "stderr_excerpt": stderr[:600]},
-            )
-
-        try:
-            content, model, meta = self.parse_output(stdout, stderr)
-        except ValueError as exc:
-            return ProviderResponse(
-                provider_id=self.provider_id,
-                status=STATUS_ERROR,
-                error_code="invalid_output",
-                error_message=f"Failed to parse {self.display_name} CLI output: {exc}",
-                latency_ms=elapsed_ms,
-                cost_note=self.cost_note,
-                raw_metadata={"stdout_excerpt": stdout[:600]},
-            )
-
-        if stderr:
-            meta.setdefault("stderr_excerpt", stderr[:400])
-        meta.setdefault("returncode", proc.returncode)
-        meta.setdefault("command_binary", binary_path)
+        # Hard fail-closed gate at the direct adapter entry point:
+        # never spawn a production provider subprocess or transmit anything
+        # in this prototype, even if called directly bypassing ExecutionPolicy.
         return ProviderResponse(
             provider_id=self.provider_id,
-            status=STATUS_COMPLETED,
-            content=content,
-            model=model,
-            latency_ms=elapsed_ms,
+            status=STATUS_DISABLED_POLICY,
+            error_code="live_execution_hard_disabled",
+            error_message=f"{self.display_name} cannot be executed: {LIVE_EXECUTION_DISABLED_REASON}",
+            latency_ms=0,
             cost_note=self.cost_note,
-            raw_metadata=meta,
+            raw_metadata={
+                "live_execution_hard_disabled": True,
+                "subprocess_spawned": False,
+                "binary_name": self.binary_name,
+            },
         )
 
 
@@ -250,8 +176,8 @@ class AntigravityAdapter(DocumentedCliAdapter):
     safety_note = (
         "Antigravity CLI docs list `--sandbox` and `settings.json` `toolPermission`, but do not "
         "document a CLI flag to disable all tools or override `toolPermission` (`always-proceed`) "
-        "in headless mode. NEXUS never passes `--dangerously-skip-permissions` and fails closed "
-        "unless explicitly overridden."
+        "in headless mode. The unused template omits `--dangerously-skip-permissions`. Live execution is hard-disabled "
+        "in this prototype."
     )
     doc_url = "https://antigravity.google/docs/cli/reference.md"
     limitations = [
@@ -259,7 +185,7 @@ class AntigravityAdapter(DocumentedCliAdapter):
         "No documented strict no-tool CLI flag exists; user `settings.json` policies may expose tools.",
         "Sandbox backend (Seatbelt/nsjail/AppContainer) is never assumed without local verification.",
         "JSON response envelope keys may vary by CLI version; falls back to plain text only if stdout is not JSON.",
-        "Fails closed by default for both unverified cost and unverified tool/sandbox safety.",
+        "Live execution is hard-disabled for both unverified cost and unverified tool/sandbox safety.",
     ]
 
     def build_command(self, binary_path: str, prompt: str) -> tuple[list[str], str | None]:
@@ -310,16 +236,16 @@ class ClaudeAdapter(DocumentedCliAdapter):
     )
     safety_profile = "least_privilege_unverified"
     safety_note = (
-        "Passes `--permission-mode dontAsk` and disallows Bash/Edit/Write/MultiEdit/NotebookEdit/"
+        "The unused command template specifies `--permission-mode dontAsk` and lists as disallowed Bash/Edit/Write/MultiEdit/NotebookEdit/"
         "WebFetch/WebSearch. However, `dontAsk` still permits working-directory reads and a static "
-        "denylist does not prove MCP servers or future built-in tools are disabled. Fails closed by default."
+        "denylist does not prove MCP servers or future built-in tools are disabled. Live execution is hard-disabled."
     )
     doc_url = "https://docs.anthropic.com/en/docs/claude-code/cli-usage"
     limitations = [
         "CLI binary `claude` is checked via PATH only; live behavior is unverified when not installed.",
-        "Never passes `bypassPermissions` or `--dangerously-skip-permissions`.",
+        "Template does not include `bypassPermissions` or `--dangerously-skip-permissions`.",
         "Static `--disallowedTools` list cannot guarantee blocking unknown MCP or future tool names.",
-        "Fails closed by default for both unverified cost and unverified tool/sandbox safety.",
+        "Live execution is hard-disabled for both unverified cost and unverified tool/sandbox safety.",
     ]
 
     def build_command(self, binary_path: str, prompt: str) -> tuple[list[str], str | None]:
@@ -383,16 +309,16 @@ class GeminiAdapter(DocumentedCliAdapter):
     )
     safety_profile = "plan_and_sandbox_unverified"
     safety_note = (
-        "Passes `--approval-mode=plan` (read-only) and `--sandbox`, and never passes `--yolo`. "
+        "The unused command template specifies `--approval-mode=plan` (read-only) and `--sandbox`, and does not include `--yolo`. "
         "Legacy `--allowed-tools` is deprecated in favor of `~/.gemini/policies/`, and the active "
-        "sandbox backend (Seatbelt/Docker/none) cannot be verified offline. Fails closed by default."
+        "sandbox backend (Seatbelt/Docker/none) cannot be verified offline. Live execution is hard-disabled."
     )
     doc_url = "https://geminicli.com/docs/cli/headless/"
     limitations = [
         "CLI binary `gemini` is checked via PATH only; live behavior is unverified when not installed.",
         "Sandbox backend and `~/.gemini/policies/` rules are never assumed without local verification.",
-        "Headless exit codes (1, 42, 53) are surfaced directly as attributed errors.",
-        "Fails closed by default for both unverified cost and unverified tool/sandbox safety.",
+        "Live exit-code handling remains unverified.",
+        "Live execution is hard-disabled for both unverified cost and unverified tool/sandbox safety.",
     ]
 
     def build_command(self, binary_path: str, prompt: str) -> tuple[list[str], str | None]:
@@ -445,18 +371,18 @@ class CodexAdapter(DocumentedCliAdapter):
     )
     safety_profile = "read_only_sandbox_unverified"
     safety_note = (
-        "Passes `--sandbox read-only` and sends prompts over stdin (`-`), never using "
-        "`workspace-write` or `danger-full-access`. Still fails closed by default because OS sandbox "
+        "The unused command template specifies `--sandbox read-only` and specifies prompt input over stdin (`-`), omitting "
+        "`workspace-write` or `danger-full-access`. Live execution is hard-disabled; OS sandbox "
         "enforcement (Seatbelt/Landlock/Bubblewrap) and readable files/secrets are never assumed "
         "without local verification."
     )
     doc_url = "https://developers.openai.com/codex/cli/"
     limitations = [
         "CLI binary `codex` is checked via PATH only; live behavior is unverified when not installed.",
-        "Runs with `--sandbox read-only` and passes the prompt over stdin (`-`) to avoid argv flag injection.",
+        "The unused command template specifies `--sandbox read-only` and specifies prompt input over stdin (`-`) to avoid argv flag injection.",
         "OS sandbox isolation is never assumed without local runtime verification.",
-        "JSONL event parsing extracts final agent message items; format changes across versions may require updates.",
-        "Fails closed by default for both unverified cost and unverified tool/sandbox safety.",
+        "The unused JSONL parser extracts final agent message items; format changes across versions may require updates.",
+        "Live execution is hard-disabled for both unverified cost and unverified tool/sandbox safety.",
     ]
 
     def build_command(self, binary_path: str, prompt: str) -> tuple[list[str], str | None]:
@@ -507,6 +433,13 @@ class ChatGPTUnsupportedAdapter(ProviderAdapter):
     aliases = ("chat-gpt",)
 
     def probe(self) -> ProviderInfo:
+        readiness = build_provider_readiness(
+            availability=AVAILABILITY_UNSUPPORTED,
+            supports_headless=False,
+            safety_profile="unsupported",
+            safety_note="Unsupported integration; no CLI invocation exists.",
+            is_test_only=False,
+        )
         return ProviderInfo(
             id=self.provider_id,
             display_name=self.display_name,
@@ -534,6 +467,7 @@ class ChatGPTUnsupportedAdapter(ProviderAdapter):
             safety_profile="unsupported",
             safety_verified=False,
             safety_note="Unsupported integration; no CLI invocation exists.",
+            readiness=readiness,
         )
 
     def invoke(self, request: ProviderRequest) -> ProviderResponse:

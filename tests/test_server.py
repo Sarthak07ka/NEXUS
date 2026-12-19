@@ -4,12 +4,15 @@ from __future__ import annotations
 
 import http.client
 import json
+import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import threading
 import time
 import unittest
+from unittest import mock
 
 from nexus.adapters import AdapterRegistry, build_default_registry
 from nexus.models import ExecutionPolicy
@@ -603,6 +606,107 @@ class ServerSecurityAndIntegrationTests(unittest.TestCase):
             self.assertTrue(json.loads(raw.decode("utf-8"))["deleted"])
         finally:
             self._stop_server(server, thread)
+
+    def test_api_dispatch_refuses_sentinel_clis_on_temp_path_and_exposes_readiness(self) -> None:
+        root = Path(self._tmp.name)
+        marker = root / "api_sentinel.log"
+        bin_dir = root / "sentinel-bin"
+        bin_dir.mkdir(parents=True, exist_ok=True)
+        for name in ("agy", "claude", "gemini", "codex"):
+            script = bin_dir / name
+            script.write_text(f'#!/bin/sh\necho "{name}" >> "{marker}"\nexit 0\n', encoding="utf-8")
+            script.chmod(script.stat().st_mode | stat.S_IXUSR)
+
+        with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+            server, thread = self._start_server(registry=build_default_registry())
+            try:
+                port = server.bind_port
+                headers = {
+                    CSRF_HEADER_NAME: server.csrf_token,
+                    "Origin": f"http://127.0.0.1:{port}",
+                }
+
+                # /api/status exposes hard-disabled flag and zero ready providers.
+                status, _, raw = self._req(port, "GET", "/api/status")
+                self.assertEqual(status, 200)
+                st = json.loads(raw.decode("utf-8"))
+                self.assertTrue(st["live_execution_hard_disabled"])
+                self.assertEqual(st["ready_provider_count"], 0)
+                self.assertEqual(st["enabled_provider_count"], 0)
+
+                # /api/providers exposes honest 5-check readiness breakdown even when sentinel CLIs exist.
+                status, _, raw = self._req(port, "GET", "/api/providers")
+                self.assertEqual(status, 200)
+                providers = {p["id"]: p for p in json.loads(raw.decode("utf-8"))["providers"]}
+                for pid in ("antigravity", "claude", "gemini", "codex"):
+                    self.assertEqual(providers[pid]["availability"], "available")
+                    self.assertEqual(providers[pid]["readiness"]["overall_status"], "not_ready")
+                    self.assertFalse(providers[pid]["readiness"]["ready"])
+                    self.assertEqual(providers[pid]["block_code"], "live_execution_hard_disabled")
+                self.assertEqual(providers["chatgpt"]["readiness"]["overall_status"], "unsupported")
+                self.assertFalse(providers["chatgpt"]["readiness"]["ready"])
+
+                # Shared prompt dispatch refuses all 4 present sentinel CLIs + ChatGPT without spawning.
+                status, _, raw = self._req(port, "POST", "/api/conversations", body={}, headers=headers)
+                created = json.loads(raw.decode("utf-8"))
+                conv_id = created["conversation"]["id"]
+                fp = created["context_preview"]["context_fingerprint"]
+
+                status, _, raw = self._req(
+                    port,
+                    "POST",
+                    f"/api/conversations/{conv_id}/messages",
+                    body={
+                        "prompt": "Attempt live dispatch",
+                        "targets": ["antigravity", "claude", "gemini", "codex", "chatgpt"],
+                        "expected_context_fingerprint": fp,
+                        "wait": True,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(status, 200)
+                out = json.loads(raw.decode("utf-8"))
+                statuses = {r["provider_id"]: (r["status"], r["error_code"]) for r in out["results"]}
+                for pid in ("antigravity", "claude", "gemini", "codex"):
+                    self.assertEqual(statuses[pid], ("disabled_policy", "live_execution_hard_disabled"))
+                self.assertEqual(statuses["chatgpt"], ("unsupported", "integration_unsupported"))
+
+                # Assignment dispatch also refuses all present sentinel CLIs without spawning.
+                tasks = {
+                    "antigravity": "T1",
+                    "claude": "T2",
+                    "gemini": "T3",
+                    "codex": "T4",
+                }
+                status, _, raw = self._req(
+                    port,
+                    "POST",
+                    f"/api/conversations/{conv_id}/assignment-preview",
+                    body={"assignments": tasks},
+                    headers=headers,
+                )
+                prev = json.loads(raw.decode("utf-8"))["assignment_preview"]
+                status, _, raw = self._req(
+                    port,
+                    "POST",
+                    f"/api/conversations/{conv_id}/assignments",
+                    body={
+                        "assignments": tasks,
+                        "expected_context_fingerprint": prev["context_fingerprint"],
+                        "expected_assignment_fingerprint": prev["assignment_fingerprint"],
+                        "wait": True,
+                    },
+                    headers=headers,
+                )
+                self.assertEqual(status, 200)
+                asg_out = json.loads(raw.decode("utf-8"))
+                for r in asg_out["results"]:
+                    self.assertEqual(r["status"], "disabled_policy")
+                    self.assertEqual(r["error_code"], "live_execution_hard_disabled")
+
+                self.assertFalse(marker.exists(), "No benign sentinel executable may ever run!")
+            finally:
+                self._stop_server(server, thread)
 
 
 if __name__ == "__main__":

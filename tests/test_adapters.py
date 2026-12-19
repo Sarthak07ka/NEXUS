@@ -1,11 +1,17 @@
-"""Unit tests for provider adapter interface, honest detection, and CLI parsing."""
+"""Unit tests for provider adapter interface, readiness schema, hard-disabled live paths, and CLI parsing."""
 
 from __future__ import annotations
 
 import json
+import os
+from pathlib import Path
+import stat
 import subprocess
+import tempfile
 import unittest
+from unittest import mock
 
+from nexus.__main__ import main as cli_main
 from nexus.adapters import (
     AdapterRegistry,
     AntigravityAdapter,
@@ -20,11 +26,9 @@ from nexus.models import (
     AVAILABILITY_MISSING_CLI,
     AVAILABILITY_UNSUPPORTED,
     COST_UNKNOWN,
+    ExecutionPolicy,
     ProviderRequest,
-    STATUS_COMPLETED,
-    STATUS_ERROR,
-    STATUS_TIMEOUT,
-    STATUS_UNAVAILABLE,
+    STATUS_DISABLED_POLICY,
     STATUS_UNSUPPORTED,
 )
 from nexus.testing.fake_adapters import TestOnlyFakeAdapter
@@ -40,22 +44,51 @@ def _fake_req(prompt: str = "hello world") -> ProviderRequest:
     )
 
 
+def _create_sentinel_bin_dir(root: Path, marker_file: Path) -> Path:
+    bin_dir = root / "bin"
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for name in ("agy", "claude", "gemini", "codex"):
+        script = bin_dir / name
+        script.write_text(
+            f'#!/bin/sh\nprintf "%s\\n" "{name}" >> "{marker_file}"\nexit 0\n',
+            encoding="utf-8",
+        )
+        script.chmod(script.stat().st_mode | stat.S_IXUSR)
+    return bin_dir
+
+
 class AdapterTests(unittest.TestCase):
-    def test_default_registry_contains_five_honest_providers(self) -> None:
+    def test_default_registry_contains_five_honest_not_ready_providers(self) -> None:
         registry = build_default_registry(which=lambda _name: None)
         infos = registry.probe_all()
         ids = [i.id for i in infos]
         self.assertEqual(ids, ["antigravity", "claude", "gemini", "codex", "chatgpt"])
+        expected_checks = {
+            "supported_interface",
+            "installation",
+            "auth_and_entitlement",
+            "no_overage_cost_guarantee",
+            "tool_and_workspace_scope",
+        }
         for info in infos:
             self.assertFalse(info.auth_verified)
             self.assertEqual(info.cost_policy, COST_UNKNOWN)
             self.assertFalse(info.is_test_only)
+            self.assertFalse(info.readiness["ready"])
+            self.assertFalse(info.readiness["live_invocation_allowed"])
+            self.assertEqual(set(info.readiness["checks"].keys()), expected_checks)
+            for check in info.readiness["checks"].values():
+                self.assertFalse(check["verified"])
             if info.id == "chatgpt":
                 self.assertEqual(info.availability, AVAILABILITY_UNSUPPORTED)
                 self.assertFalse(info.supports_headless)
+                self.assertEqual(info.readiness["overall_status"], "unsupported")
             else:
                 self.assertEqual(info.availability, AVAILABILITY_MISSING_CLI)
                 self.assertTrue(info.supports_headless)
+                self.assertEqual(info.readiness["overall_status"], "not_ready")
+                self.assertIn("hard-disabled", info.safety_note)
+                self.assertNotIn("unless explicitly overridden", info.safety_note)
 
     def test_registry_extensibility_and_aliases(self) -> None:
         registry = build_default_registry(which=lambda _name: None)
@@ -67,142 +100,147 @@ class AdapterTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             registry.register(TestOnlyFakeAdapter("custom-local"))
 
-    def test_available_binary_still_does_not_claim_verified_auth_or_zero_cost(self) -> None:
+    def test_available_binary_still_not_ready_and_unverified(self) -> None:
         adapter = AntigravityAdapter(which=lambda name: f"/opt/bin/{name}")
         info = adapter.probe()
         self.assertEqual(info.availability, AVAILABILITY_AVAILABLE)
         self.assertEqual(info.binary_path, "/opt/bin/agy")
         self.assertFalse(info.auth_verified)
         self.assertEqual(info.cost_policy, COST_UNKNOWN)
-        self.assertIn("not verified", info.cost_note.lower())
+        self.assertEqual(info.readiness["overall_status"], "not_ready")
+        self.assertFalse(info.readiness["ready"])
+        self.assertFalse(info.readiness["live_invocation_allowed"])
+        self.assertEqual(info.readiness["checks"]["installation"]["status"], "binary_found_unverified")
+        self.assertEqual(info.readiness["checks"]["auth_and_entitlement"]["status"], "unverified")
+        self.assertEqual(info.readiness["checks"]["no_overage_cost_guarantee"]["status"], "unverified")
 
-    def test_antigravity_cli_invocation_and_json_parse(self) -> None:
-        captured: dict[str, object] = {}
+    def test_direct_production_adapters_refuse_before_spawning_sentinel_binaries(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "sentinel_ran.log"
+            bin_dir = _create_sentinel_bin_dir(root, marker)
 
-        def fake_runner(argv, **kwargs):
-            captured["argv"] = argv
-            captured["kwargs"] = kwargs
-            return subprocess.CompletedProcess(
-                argv,
-                0,
-                stdout=json.dumps({"response": "Rebase replays commits.", "model": "gemini-test"}),
-                stderr="",
-            )
+            def fail_if_called(*args, **kwargs):
+                raise AssertionError(f"subprocess runner must NEVER be invoked: {args}")
 
-        adapter = AntigravityAdapter(which=lambda name: f"/mock/bin/{name}", runner=fake_runner)
-        resp = adapter.invoke(_fake_req("What is git rebase?; rm -rf /"))
-        self.assertEqual(resp.status, STATUS_COMPLETED)
-        self.assertEqual(resp.content, "Rebase replays commits.")
-        self.assertEqual(resp.model, "gemini-test")
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+                for adapter_cls in (AntigravityAdapter, ClaudeAdapter, GeminiAdapter, CodexAdapter):
+                    adapter = adapter_cls(runner=fail_if_called)
+                    info = adapter.probe()
+                    self.assertEqual(info.availability, AVAILABILITY_AVAILABLE)
+                    self.assertFalse(info.readiness["ready"])
+                    resp = adapter.invoke(_fake_req("Do not run"))
+                    self.assertEqual(resp.status, STATUS_DISABLED_POLICY)
+                    self.assertEqual(resp.error_code, "live_execution_hard_disabled")
+                    self.assertFalse(resp.raw_metadata.get("subprocess_spawned"))
+
+            self.assertFalse(marker.exists(), "Benign sentinel CLI executable must NEVER run!")
+
+    def test_cli_rejects_removed_live_override_flags(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            marker = root / "cli_sentinel.log"
+            bin_dir = _create_sentinel_bin_dir(root, marker)
+            with mock.patch.dict(os.environ, {"PATH": f"{bin_dir}:{os.environ.get('PATH', '')}"}):
+                for bad_args in (
+                    ["--enable-live-providers"],
+                    ["--allow-unverified-tool-safety"],
+                    ["--allow-provider", "antigravity"],
+                    ["--enable-live-providers", "--allow-unverified-tool-safety", "--allow-provider=claude"],
+                ):
+                    code = cli_main(bad_args)
+                    self.assertEqual(code, 2, msg=f"Expected rejection for {bad_args}")
+            self.assertFalse(marker.exists())
+
+    def test_permissive_policy_overrides_are_rejected(self) -> None:
+        with self.assertRaises(ValueError):
+            ExecutionPolicy(allow_unknown_or_paid=True)
+        with self.assertRaises(ValueError):
+            ExecutionPolicy(allow_unverified_tool_safety=True)
+
+        # Even bypassing __post_init__ must STILL fail closed in evaluate().
+        policy = ExecutionPolicy()
+        object.__setattr__(policy, "allow_unknown_or_paid", True)
+        object.__setattr__(policy, "allow_unverified_tool_safety", True)
+        info = AntigravityAdapter(which=lambda name: f"/mock/{name}").probe()
+        allowed, code, _reason = policy.evaluate(info)
+        self.assertFalse(allowed)
+        self.assertEqual(code, "live_execution_hard_disabled")
+
+    def test_antigravity_command_builder_and_json_parser(self) -> None:
+        adapter = AntigravityAdapter(which=lambda name: f"/mock/bin/{name}")
+        argv, stdin_text = adapter.build_command("/mock/bin/agy", "What is git rebase?; rm -rf /")
         self.assertEqual(
-            captured["argv"],
+            argv,
             ["/mock/bin/agy", "--sandbox", "-p", "What is git rebase?; rm -rf /", "--output-format", "json"],
         )
-        self.assertNotIn("--dangerously-skip-permissions", captured["argv"])  # type: ignore[arg-type]
-        self.assertFalse(captured["kwargs"]["shell"])  # type: ignore[index]
-        info = adapter.probe()
-        self.assertEqual(info.safety_profile, "no_documented_no_tool_mode")
-        self.assertFalse(info.safety_verified)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertIsNone(stdin_text)
+        content, model, meta = adapter.parse_output(
+            json.dumps({"response": "Rebase replays commits.", "model": "gemini-test"}), ""
+        )
+        self.assertEqual(content, "Rebase replays commits.")
+        self.assertEqual(model, "gemini-test")
+        self.assertEqual(meta["output_format"], "json")
 
-    def test_claude_cli_json_and_error_flag(self) -> None:
-        def ok_runner(argv, **kwargs):
-            self.assertIn("--permission-mode", argv)
-            self.assertIn("dontAsk", argv)
-            self.assertIn("--disallowedTools", argv)
-            self.assertNotIn("bypassPermissions", argv)
-            self.assertNotIn("--dangerously-skip-permissions", argv)
-            self.assertFalse(kwargs["shell"])
-            return subprocess.CompletedProcess(
-                argv,
-                0,
-                stdout=json.dumps({"type": "result", "result": "Claude answer", "is_error": False, "session_id": "s1"}),
-                stderr="",
+    def test_claude_command_builder_and_parser(self) -> None:
+        adapter = ClaudeAdapter(which=lambda _: "/mock/claude")
+        argv, stdin_text = adapter.build_command("/mock/claude", "hello")
+        self.assertIn("--permission-mode", argv)
+        self.assertIn("dontAsk", argv)
+        self.assertIn("--disallowedTools", argv)
+        self.assertNotIn("bypassPermissions", argv)
+        self.assertNotIn("--dangerously-skip-permissions", argv)
+        self.assertIsNone(stdin_text)
+        content, _model, meta = adapter.parse_output(
+            json.dumps({"type": "result", "result": "Claude answer", "is_error": False, "session_id": "s1"}),
+            "",
+        )
+        self.assertEqual(content, "Claude answer")
+        self.assertEqual(meta["session_id"], "s1")
+        with self.assertRaises(ValueError):
+            adapter.parse_output(
+                json.dumps({"type": "result", "result": "Auth required", "is_error": True}),
+                "",
             )
 
-        adapter = ClaudeAdapter(which=lambda _: "/mock/claude", runner=ok_runner)
-        self.assertEqual(adapter.probe().safety_profile, "least_privilege_unverified")
-        self.assertFalse(adapter.probe().safety_verified)
-        resp = adapter.invoke(_fake_req())
-        self.assertEqual(resp.status, STATUS_COMPLETED)
-        self.assertEqual(resp.content, "Claude answer")
-        self.assertEqual(resp.raw_metadata["session_id"], "s1")
+    def test_gemini_command_builder_and_parser(self) -> None:
+        adapter = GeminiAdapter(which=lambda _: "/mock/gemini")
+        argv, stdin_text = adapter.build_command("/mock/gemini", "hello")
+        self.assertIn("--approval-mode=plan", argv)
+        self.assertIn("--sandbox", argv)
+        self.assertNotIn("--yolo", argv)
+        self.assertNotIn("-y", argv)
+        self.assertIsNone(stdin_text)
+        content, _model, meta = adapter.parse_output(json.dumps({"response": "Gemini reply"}), "")
+        self.assertEqual(content, "Gemini reply")
+        self.assertEqual(meta["output_format"], "json")
+        with self.assertRaises(ValueError):
+            adapter.parse_output(json.dumps({"error": {"message": "Bad input"}}), "")
 
-        def err_runner(argv, **kwargs):
-            return subprocess.CompletedProcess(
-                argv,
-                0,
-                stdout=json.dumps({"type": "result", "result": "Auth required", "is_error": True}),
-                stderr="",
-            )
-
-        err_adapter = ClaudeAdapter(which=lambda _: "/mock/claude", runner=err_runner)
-        err_resp = err_adapter.invoke(_fake_req())
-        self.assertEqual(err_resp.status, STATUS_ERROR)
-        self.assertEqual(err_resp.error_code, "invalid_output")
-        self.assertIn("Auth required", err_resp.error_message or "")
-
-    def test_gemini_cli_error_exit_and_timeout(self) -> None:
-        def fail_runner(argv, **kwargs):
-            self.assertIn("--approval-mode=plan", argv)
-            self.assertIn("--sandbox", argv)
-            self.assertNotIn("--yolo", argv)
-            self.assertNotIn("-y", argv)
-            return subprocess.CompletedProcess(argv, 42, stdout="", stderr="Invalid prompt")
-
-        adapter = GeminiAdapter(which=lambda _: "/mock/gemini", runner=fail_runner)
-        self.assertEqual(adapter.probe().safety_profile, "plan_and_sandbox_unverified")
-        self.assertFalse(adapter.probe().safety_verified)
-        resp = adapter.invoke(_fake_req())
-        self.assertEqual(resp.status, STATUS_ERROR)
-        self.assertEqual(resp.error_code, "exit_42")
-        self.assertIn("Invalid prompt", resp.error_message or "")
-
-        def timeout_runner(argv, **kwargs):
-            raise subprocess.TimeoutExpired(argv, kwargs["timeout"])
-
-        t_adapter = GeminiAdapter(which=lambda _: "/mock/gemini", runner=timeout_runner)
-        t_resp = t_adapter.invoke(_fake_req())
-        self.assertEqual(t_resp.status, STATUS_TIMEOUT)
-        self.assertEqual(t_resp.error_code, "timeout")
-
-    def test_codex_cli_passes_prompt_via_stdin_and_parses_jsonl(self) -> None:
-        captured: dict[str, object] = {}
-
-        def fake_runner(argv, **kwargs):
-            captured["argv"] = argv
-            captured["input"] = kwargs.get("input")
-            captured["shell"] = kwargs.get("shell")
-            jsonl = "\n".join(
-                [
-                    json.dumps({"type": "thread.started", "thread_id": "thr_123"}),
-                    json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex reply"}}),
-                ]
-            )
-            return subprocess.CompletedProcess(argv, 0, stdout=jsonl, stderr="")
-
-        adapter = CodexAdapter(which=lambda _: "/mock/codex", runner=fake_runner)
-        resp = adapter.invoke(_fake_req("--dangerous-flag-looking-prompt"))
-        self.assertEqual(resp.status, STATUS_COMPLETED)
-        self.assertEqual(resp.content, "Codex reply")
-        self.assertEqual(resp.raw_metadata["thread_id"], "thr_123")
-        self.assertEqual(captured["argv"], ["/mock/codex", "exec", "--json", "--sandbox", "read-only", "-"])
-        self.assertNotIn("workspace-write", captured["argv"])  # type: ignore[arg-type]
-        self.assertNotIn("danger-full-access", captured["argv"])  # type: ignore[arg-type]
-        self.assertEqual(captured["input"], "--dangerous-flag-looking-prompt")
-        self.assertFalse(captured["shell"])
-        self.assertEqual(adapter.probe().safety_profile, "read_only_sandbox_unverified")
-        self.assertFalse(adapter.probe().safety_verified)
-
-    def test_missing_cli_returns_unavailable(self) -> None:
-        adapter = AntigravityAdapter(which=lambda _: None)
-        resp = adapter.invoke(_fake_req())
-        self.assertEqual(resp.status, STATUS_UNAVAILABLE)
-        self.assertEqual(resp.error_code, "cli_missing")
+    def test_codex_command_builder_and_jsonl_parser(self) -> None:
+        adapter = CodexAdapter(which=lambda _: "/mock/codex")
+        argv, stdin_text = adapter.build_command("/mock/codex", "--dangerous-flag-looking-prompt")
+        self.assertEqual(argv, ["/mock/codex", "exec", "--json", "--sandbox", "read-only", "-"])
+        self.assertNotIn("workspace-write", argv)
+        self.assertNotIn("danger-full-access", argv)
+        self.assertEqual(stdin_text, "--dangerous-flag-looking-prompt")
+        jsonl = "\n".join(
+            [
+                json.dumps({"type": "thread.started", "thread_id": "thr_123"}),
+                json.dumps({"type": "item.completed", "item": {"type": "agent_message", "text": "Codex reply"}}),
+            ]
+        )
+        content, _model, meta = adapter.parse_output(jsonl, "")
+        self.assertEqual(content, "Codex reply")
+        self.assertEqual(meta["thread_id"], "thr_123")
 
     def test_chatgpt_reports_unsupported(self) -> None:
         adapter = ChatGPTUnsupportedAdapter()
         info = adapter.probe()
         self.assertEqual(info.availability, AVAILABILITY_UNSUPPORTED)
+        self.assertEqual(info.readiness["overall_status"], "unsupported")
+        self.assertFalse(info.readiness["ready"])
         resp = adapter.invoke(_fake_req())
         self.assertEqual(resp.status, STATUS_UNSUPPORTED)
         self.assertEqual(resp.error_code, "integration_unsupported")

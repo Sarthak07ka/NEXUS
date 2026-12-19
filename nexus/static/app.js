@@ -170,11 +170,9 @@ function statusBadge(status) {
 
 function renderPolicyBanner() {
   if (!state.status) return;
-  const live = Boolean(state.status.policy && state.status.policy.allow_unknown_or_paid);
-  dom.policyBanner.className = live ? "policy-banner live-enabled" : "policy-banner";
-  dom.policyBanner.textContent = live
-    ? `Loopback ${state.status.bind_host}:${state.status.bind_port} · Live unknown/paid execution OPTED IN (verify billing manually).`
-    : `Loopback ${state.status.bind_host}:${state.status.bind_port} · Unknown/paid execution disabled by default. Cost is never assumed zero.`;
+  dom.policyBanner.className = "policy-banner";
+  dom.policyBanner.textContent =
+    `Loopback ${state.status.bind_host}:${state.status.bind_port} · Live provider execution HARD-DISABLED (no-overage cost & tool safety unverified). Prompt previews do NOT confine tools, file reads, network access, or costs.`;
 }
 
 function renderProviders() {
@@ -194,14 +192,22 @@ function renderProviders() {
     card.appendChild(top);
 
     const badges = el("div", "provider-badges");
-    if (provider.execution_enabled) {
-      badges.appendChild(el("span", "badge badge-info", "execution enabled"));
+    const readiness = provider.readiness || {};
+    const overall = readiness.overall_status || "not_ready";
+    if (provider.is_test_only) {
+      badges.appendChild(el("span", "badge badge-info", "test-only"));
+    } else if (overall === "unsupported") {
+      badges.appendChild(el("span", "badge badge-danger", "unsupported"));
     } else {
-      badges.appendChild(el("span", "badge badge-muted", "disabled"));
+      badges.appendChild(el("span", "badge badge-warn", "NOT READY"));
     }
-    badges.appendChild(el("span", "badge badge-muted", `cost: ${provider.cost_policy}`));
+    if (provider.execution_enabled) {
+      badges.appendChild(el("span", "badge badge-info", "fake enabled"));
+    } else {
+      badges.appendChild(el("span", "badge badge-muted", "hard-disabled"));
+    }
     if (!provider.auth_verified) {
-      badges.appendChild(el("span", "badge badge-muted", "auth unverified"));
+      badges.appendChild(el("span", "badge badge-muted", "auth/cost unverified"));
     }
     card.appendChild(badges);
 
@@ -245,20 +251,47 @@ function renderProviderDetail() {
 
   const policyBlock = el("div", "detail-block");
   policyBlock.appendChild(el("div", "detail-label", "Execution policy"));
-  policyBlock.appendChild(el("div", "", provider.execution_enabled ? "Allowed by current server policy." : `${provider.block_code}: ${provider.block_reason}`));
-  policyBlock.appendChild(el("div", "detail-label", "Tool / Sandbox safety"));
+  policyBlock.appendChild(el("div", "", provider.execution_enabled ? "Allowed for TEST-ONLY fake adapter only." : `${provider.block_code}: ${provider.block_reason}`));
+  policyBlock.appendChild(el("div", "detail-label", "Preview caveat"));
   policyBlock.appendChild(
+    el("div", "", "Prompt previews show outgoing text only and do NOT confine provider tools, file reads, network access, or costs.")
+  );
+  dom.providerDetailPanel.appendChild(policyBlock);
+
+  const readiness = provider.readiness || {};
+  const checks = readiness.checks || {};
+  const checkLabels = [
+    ["supported_interface", "Supported interface"],
+    ["installation", "Installation"],
+    ["auth_and_entitlement", "Auth & entitlement"],
+    ["no_overage_cost_guarantee", "No-overage / zero additional spend"],
+    ["tool_and_workspace_scope", "Tool & workspace scope"],
+  ];
+  const rBlock = el("div", "detail-block");
+  rBlock.appendChild(
     el(
       "div",
-      "",
-      `${provider.safety_profile || "unverified"} (verified=${Boolean(provider.safety_verified)}): ${provider.safety_note || "Not verified locally."}`
+      "detail-label",
+      `Provider readiness: ${readiness.overall_status || "not_ready"} (ready=${Boolean(readiness.ready)})`
     )
   );
-  policyBlock.appendChild(el("div", "detail-label", "Cost note"));
-  policyBlock.appendChild(el("div", "", provider.cost_note));
-  policyBlock.appendChild(el("div", "detail-label", "Auth note"));
-  policyBlock.appendChild(el("div", "", provider.auth_note));
-  dom.providerDetailPanel.appendChild(policyBlock);
+  rBlock.appendChild(el("div", "", readiness.summary || "Not ready for live execution."));
+  for (const [key, labelText] of checkLabels) {
+    const check = checks[key];
+    if (!check) continue;
+    const row = el("div", "provider-card-top");
+    row.appendChild(el("strong", "", labelText));
+    row.appendChild(
+      el(
+        "span",
+        check.verified ? "badge badge-ok" : "badge badge-warn",
+        `${check.status} (verified=${Boolean(check.verified)})`
+      )
+    );
+    rBlock.appendChild(row);
+    rBlock.appendChild(el("div", "resolved-hint", check.note || ""));
+  }
+  dom.providerDetailPanel.appendChild(rBlock);
 
   if (provider.limitations && provider.limitations.length) {
     const limBlock = el("div", "detail-block");
@@ -556,6 +589,7 @@ function renderContextDisclosure() {
   const parts = [
     `Pinned preview fp:${fpShort}`,
     `${preview.included_count}/${preview.max_messages} prior completed msg${preview.included_count === 1 ? "" : "s"} (${preview.total_chars}/${preview.max_chars} chars)`,
+    "text only — does NOT confine tools/reads/network/costs",
   ];
   if (preview.omitted_for_bounds > 0) {
     parts.push(`${preview.omitted_for_bounds} older omitted for bounds`);

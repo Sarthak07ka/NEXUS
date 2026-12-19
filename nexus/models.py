@@ -76,6 +76,19 @@ STATUS_DISABLED_POLICY = "disabled_policy"
 # Execution policy categories that remain disabled by default.
 UNKNOWN_OR_PAID_COST_POLICIES = frozenset({COST_UNKNOWN, COST_PAID_API})
 
+LIVE_EXECUTION_HARD_DISABLED = True
+
+LIVE_EXECUTION_DISABLED_REASON = (
+    "Live provider execution is hard-disabled in this prototype because zero-additional-spend "
+    "(no-overage) behavior, auth/entitlement, and tool/workspace confinement are not verified. "
+    "Prompt previews show outgoing text only and do NOT confine tools, file reads, network access, or costs."
+)
+
+PREVIEW_CONFINEMENT_NOTICE = (
+    "Prompt previews disclose outgoing text only — they do NOT confine provider tools, "
+    "file reads, network access, or costs."
+)
+
 MAX_HANDOFF_CHAIN_DEPTH = 12
 EXCERPT_MAX_CHARS = 240
 
@@ -110,9 +123,119 @@ class ProviderInfo:
     safety_profile: str = "unverified"
     safety_verified: bool = False
     safety_note: str = "Tool/sandbox safety has not been verified locally."
+    readiness: dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
+
+
+def build_provider_readiness(
+    *,
+    availability: str,
+    supports_headless: bool,
+    safety_profile: str,
+    safety_note: str,
+    is_test_only: bool,
+    binary_name: str | None = None,
+    binary_path: str | None = None,
+) -> dict[str, Any]:
+    """Build an honest, structured readiness breakdown with zero private account details."""
+    if is_test_only:
+        return {
+            "overall_status": "test_only",
+            "ready": False,
+            "live_invocation_allowed": False,
+            "test_only": True,
+            "summary": "Explicitly TEST-ONLY in-memory fake adapter for offline automated tests.",
+            "checks": {
+                "supported_interface": {
+                    "status": "test_only",
+                    "verified": False,
+                    "note": "In-memory synthetic fake interface (not a real provider).",
+                },
+                "installation": {
+                    "status": "test_only",
+                    "verified": False,
+                    "note": "In-memory Python test double; no CLI binary exists.",
+                },
+                "auth_and_entitlement": {
+                    "status": "not_applicable",
+                    "verified": False,
+                    "note": "No authentication or account exists for test-only fakes.",
+                },
+                "no_overage_cost_guarantee": {
+                    "status": "test_only",
+                    "verified": False,
+                    "note": "Makes zero external calls; not applicable to real provider billing.",
+                },
+                "tool_and_workspace_scope": {
+                    "status": "test_only",
+                    "verified": False,
+                    "note": "No tools, filesystem writes, or network calls exist in this fake.",
+                },
+            },
+        }
+
+    is_unsupported = (availability == AVAILABILITY_UNSUPPORTED or not supports_headless)
+    overall = "unsupported" if is_unsupported else "not_ready"
+
+    if is_unsupported:
+        iface_status = "unsupported"
+        iface_note = "No supported, documented headless CLI or local consumer API exists; consumer web/desktop UI is not automated."
+        inst_status = "not_applicable"
+        inst_note = "No supported CLI binary exists for consumer ChatGPT."
+        tool_status = "not_applicable"
+        tool_note = "Unsupported integration; no tool execution path exists in NEXUS."
+    else:
+        iface_status = "documented_unverified"
+        iface_note = "Adapter targets a publicly documented headless CLI mode, not yet verified against a live installed version."
+        if availability == AVAILABILITY_AVAILABLE and binary_path:
+            inst_status = "binary_found_unverified"
+            inst_note = f"Binary '{binary_name or 'cli'}' found on PATH ({binary_path}); version, behavior, and flags are unverified."
+        else:
+            inst_status = "binary_missing"
+            inst_note = f"CLI binary '{binary_name or 'cli'}' was not found on PATH."
+        tool_status = safety_profile or "unverified"
+        tool_note = f"{safety_note} {PREVIEW_CONFINEMENT_NOTICE}"
+
+    return {
+        "overall_status": overall,
+        "ready": False,
+        "live_invocation_allowed": False,
+        "test_only": False,
+        "summary": (
+            "Unsupported integration (consumer UI is not automated)."
+            if is_unsupported
+            else "NOT READY — live execution is hard-disabled in this prototype."
+        ),
+        "checks": {
+            "supported_interface": {
+                "status": iface_status,
+                "verified": False,
+                "note": iface_note,
+            },
+            "installation": {
+                "status": inst_status,
+                "verified": False,
+                "note": inst_note,
+            },
+            "auth_and_entitlement": {
+                "status": "unverified",
+                "verified": False,
+                "note": "Unverified (no live auth or entitlement probe is performed, and no private account details are embedded).",
+            },
+            "no_overage_cost_guarantee": {
+                "status": "unverified",
+                "verified": False,
+                "note": "Unverified — zero-additional-spend / no-overage behavior cannot be guaranteed without provider-verified limits.",
+            },
+            "tool_and_workspace_scope": {
+                "status": tool_status,
+                "verified": False,
+                "note": tool_note,
+            },
+        },
+    }
 
 
 @dataclass(frozen=True)
@@ -150,7 +273,7 @@ class ProviderResponse:
 
 @dataclass(frozen=True)
 class ExecutionPolicy:
-    """Server-side policy controlling whether unknown or paid providers may run."""
+    """Server-side policy enforcing hard-disabled live execution in this prototype."""
 
     allow_unknown_or_paid: bool = False
     allow_unverified_tool_safety: bool = False
@@ -161,6 +284,14 @@ class ExecutionPolicy:
     max_context_messages: int = DEFAULT_MAX_CONTEXT_MESSAGES
     max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS
     max_context_message_chars: int = DEFAULT_MAX_CONTEXT_MESSAGE_CHARS
+
+    def __post_init__(self) -> None:
+        if self.allow_unknown_or_paid or self.allow_unverified_tool_safety:
+            raise ValueError(
+                "Permissive live-provider policy overrides (allow_unknown_or_paid / "
+                "allow_unverified_tool_safety) are rejected in this prototype. "
+                f"{LIVE_EXECUTION_DISABLED_REASON}"
+            )
 
     def evaluate(self, info: ProviderInfo) -> tuple[bool, str | None, str | None]:
         """Return (allowed, error_code, error_message) for invoking a provider."""
@@ -185,45 +316,23 @@ class ExecutionPolicy:
             return (
                 False,
                 "cli_missing",
-                f"Required CLI binary '{expected}' was not found on PATH.",
+                f"Required CLI binary '{expected}' was not found on PATH. "
+                f"Even if installed, live execution remains hard-disabled in this prototype.",
             )
 
-        if info.cost_policy in UNKNOWN_OR_PAID_COST_POLICIES:
-            if not self.allow_unknown_or_paid:
-                return (
-                    False,
-                    "policy_disabled_by_default",
-                    (
-                        f"{info.display_name} execution is disabled by default because its cost "
-                        f"policy is '{info.cost_policy}' ({info.cost_note}). Start the server with "
-                        f"--enable-live-providers and --allow-provider {info.id} to opt in."
-                    ),
-                )
-
-        if not info.safety_verified and not self.allow_unverified_tool_safety:
-            return (
-                False,
-                "cli_safety_unverified",
-                (
-                    f"{info.display_name} fails closed because its least-privilege/no-tool safety "
-                    f"profile ('{info.safety_profile}') is not verified locally ({info.safety_note}). "
-                    f"Explicit opt-in via --allow-unverified-tool-safety is required."
-                ),
-            )
-
-        if self.allowed_providers and info.id not in self.allowed_providers:
-            return (
-                False,
-                "provider_not_allowlisted",
-                f"{info.display_name} is not in the explicit provider allowlist.",
-            )
-
-        return True, None, None
+        # Fail closed unconditionally for every real provider — even if CLI is present
+        # or a caller tried to mutate policy attributes to bypass __post_init__.
+        return (
+            False,
+            "live_execution_hard_disabled",
+            f"{info.display_name} cannot be executed: {LIVE_EXECUTION_DISABLED_REASON}",
+        )
 
     def to_dict(self) -> dict[str, Any]:
         return {
-            "allow_unknown_or_paid": self.allow_unknown_or_paid,
-            "allow_unverified_tool_safety": self.allow_unverified_tool_safety,
+            "live_execution_hard_disabled": LIVE_EXECUTION_HARD_DISABLED,
+            "allow_unknown_or_paid": False,
+            "allow_unverified_tool_safety": False,
             "allowed_providers": sorted(self.allowed_providers),
             "allow_test_adapters": self.allow_test_adapters,
             "default_timeout_seconds": self.default_timeout_seconds,
@@ -231,6 +340,7 @@ class ExecutionPolicy:
             "max_context_messages": self.max_context_messages,
             "max_context_chars": self.max_context_chars,
             "max_context_message_chars": self.max_context_message_chars,
+            "preview_confinement_notice": PREVIEW_CONFINEMENT_NOTICE,
         }
 
 

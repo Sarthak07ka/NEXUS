@@ -62,56 +62,41 @@ class OrchestratorTests(unittest.TestCase):
         self.assertEqual(out["run"]["status"], "failed")
         by_id = {r["provider_id"]: r for r in out["results"]}
         self.assertEqual(by_id["antigravity"]["status"], STATUS_DISABLED_POLICY)
-        self.assertEqual(by_id["antigravity"]["error_code"], "policy_disabled_by_default")
+        self.assertEqual(by_id["antigravity"]["error_code"], "live_execution_hard_disabled")
         self.assertEqual(by_id["claude"]["status"], STATUS_UNAVAILABLE)
         self.assertEqual(by_id["gemini"]["status"], STATUS_UNAVAILABLE)
         self.assertEqual(by_id["codex"]["status"], STATUS_UNAVAILABLE)
         self.assertEqual(by_id["chatgpt"]["status"], STATUS_UNSUPPORTED)
 
-    def test_opt_in_requires_allowlist_and_unverified_safety_opt_in(self) -> None:
+    def test_permissive_policy_overrides_cannot_enable_real_provider(self) -> None:
         invoked: list[str] = []
 
         def fake_runner(argv, **kwargs):
             invoked.append(argv[0])
-            raise RuntimeError("Should never execute without safety opt-in")
+            raise RuntimeError("Should never execute in this prototype")
 
         registry = AdapterRegistry([AntigravityAdapter(which=lambda _: "/mock/agy", runner=fake_runner)])
-        # Even with allow_unknown_or_paid=True AND provider allowlisted, fail closed on unverified CLI safety!
-        policy_no_safety = ExecutionPolicy(
-            allow_unknown_or_paid=True,
-            allow_unverified_tool_safety=False,
-            allowed_providers=frozenset({"antigravity"}),
-        )
-        orch_safe = NexusOrchestrator(store=self.store, registry=registry, policy=policy_no_safety)
-        conv = self.store.create_conversation("Safety fail-closed check")
-        out_safe = orch_safe.dispatch_prompt(
-            conversation_id=conv["id"],
-            prompt="hi",
-            targets=["antigravity"],
-            expected_context_fingerprint=self._fp(orch_safe, conv["id"]),
-            wait=True,
-        )
-        self.assertEqual(invoked, [])
-        self.assertEqual(out_safe["results"][0]["status"], STATUS_DISABLED_POLICY)
-        self.assertEqual(out_safe["results"][0]["error_code"], "cli_safety_unverified")
+        with self.assertRaises(ValueError):
+            ExecutionPolicy(allow_unknown_or_paid=True)
+        with self.assertRaises(ValueError):
+            ExecutionPolicy(allow_unverified_tool_safety=True)
 
-        # When safety opt-in IS enabled, allowlist is still enforced.
-        policy_wrong_allow = ExecutionPolicy(
-            allow_unknown_or_paid=True,
-            allow_unverified_tool_safety=True,
-            allowed_providers=frozenset({"claude"}),
-        )
-        orch_allow = NexusOrchestrator(store=self.store, registry=registry, policy=policy_wrong_allow)
-        out_allow = orch_allow.dispatch_prompt(
+        # Even forcibly mutating policy attributes after construction still fails closed.
+        policy = ExecutionPolicy(allowed_providers=frozenset({"antigravity"}))
+        object.__setattr__(policy, "allow_unknown_or_paid", True)
+        object.__setattr__(policy, "allow_unverified_tool_safety", True)
+        orch = NexusOrchestrator(store=self.store, registry=registry, policy=policy)
+        conv = self.store.create_conversation("Hard-disabled check")
+        out = orch.dispatch_prompt(
             conversation_id=conv["id"],
             prompt="hi",
             targets=["antigravity"],
-            expected_context_fingerprint=self._fp(orch_allow, conv["id"]),
+            expected_context_fingerprint=self._fp(orch, conv["id"]),
             wait=True,
         )
         self.assertEqual(invoked, [])
-        self.assertEqual(out_allow["results"][0]["status"], STATUS_DISABLED_POLICY)
-        self.assertEqual(out_allow["results"][0]["error_code"], "provider_not_allowlisted")
+        self.assertEqual(out["results"][0]["status"], STATUS_DISABLED_POLICY)
+        self.assertEqual(out["results"][0]["error_code"], "live_execution_hard_disabled")
 
     def test_six_providers_run_genuinely_concurrently_no_two_agent_limit(self) -> None:
         # Barrier(6) will ONLY succeed if all 6 adapters execute simultaneously in parallel!

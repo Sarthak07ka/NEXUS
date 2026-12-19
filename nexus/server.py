@@ -303,6 +303,10 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/status":
             providers = self.server.orchestrator.list_providers()
+            readiness_counts: dict[str, int] = {}
+            for p in providers:
+                overall = (p.get("readiness") or {}).get("overall_status", "not_ready")
+                readiness_counts[overall] = readiness_counts.get(overall, 0) + 1
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -311,9 +315,12 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
                     "bind_host": self.server.bind_host,
                     "bind_port": self.server.bind_port,
                     "loopback_only": True,
+                    "live_execution_hard_disabled": True,
                     "policy": self.server.policy.to_dict(),
                     "provider_count": len(providers),
+                    "ready_provider_count": sum(1 for p in providers if (p.get("readiness") or {}).get("ready")),
                     "enabled_provider_count": sum(1 for p in providers if p["execution_enabled"]),
+                    "readiness_counts": readiness_counts,
                     "db_path": str(self.server.store.db_path),
                 },
             )

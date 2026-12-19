@@ -5,14 +5,23 @@ from __future__ import annotations
 import argparse
 import sys
 
-from .models import ExecutionPolicy, default_db_path
+from .models import ExecutionPolicy, LIVE_EXECUTION_DISABLED_REASON, default_db_path
 from .server import create_server, validate_loopback_host
+
+REMOVED_LIVE_OVERRIDE_FLAGS = (
+    "--enable-live-providers",
+    "--allow-unverified-tool-safety",
+    "--allow-provider",
+)
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python3 -m nexus",
-        description="Run the local-first NEXUS multi-provider orchestration server (loopback only).",
+        description=(
+            "Run the local-first NEXUS multi-provider orchestration server (loopback only). "
+            "Live provider execution is hard-disabled in this prototype."
+        ),
     )
     parser.add_argument(
         "--host",
@@ -42,22 +51,6 @@ def build_parser() -> argparse.ArgumentParser:
         help="Default per-provider timeout in seconds (default: 60).",
     )
     parser.add_argument(
-        "--enable-live-providers",
-        action="store_true",
-        help=(
-            "Explicit opt-in to allow invoking locally installed CLI providers whose cost "
-            "policy is unknown or paid. Disabled by default."
-        ),
-    )
-    parser.add_argument(
-        "--allow-unverified-tool-safety",
-        action="store_true",
-        help=(
-            "Explicit opt-in to allow invoking CLIs whose least-privilege/no-tool or sandbox "
-            "behavior has not been verified locally. Fails closed by default."
-        ),
-    )
-    parser.add_argument(
         "--max-context-messages",
         type=int,
         default=12,
@@ -69,22 +62,23 @@ def build_parser() -> argparse.ArgumentParser:
         default=8000,
         help="Maximum total characters of prior completed context per normal dispatch (default: 8000).",
     )
-    parser.add_argument(
-        "--allow-provider",
-        action="append",
-        default=[],
-        metavar="PROVIDER_ID",
-        help=(
-            "Explicitly allowlist a provider ID when --enable-live-providers is set. "
-            "May be passed multiple times."
-        ),
-    )
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    for token in raw_argv:
+        flag = token.split("=", 1)[0]
+        if flag in REMOVED_LIVE_OVERRIDE_FLAGS:
+            print(
+                f"Error: flag '{flag}' is rejected and disabled in this prototype. "
+                f"{LIVE_EXECUTION_DISABLED_REASON}",
+                file=sys.stderr,
+            )
+            return 2
+
     parser = build_parser()
-    args = parser.parse_args(argv)
+    args = parser.parse_args(raw_argv)
 
     try:
         host = validate_loopback_host(args.host)
@@ -92,17 +86,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Error: {exc}", file=sys.stderr)
         return 2
 
-    if args.enable_live_providers and not args.allow_provider:
-        print(
-            "Warning: --enable-live-providers was passed without --allow-provider. "
-            "Provide one or more --allow-provider <id> flags to restrict which live CLIs may run.",
-            file=sys.stderr,
-        )
-
     policy = ExecutionPolicy(
-        allow_unknown_or_paid=bool(args.enable_live_providers),
-        allow_unverified_tool_safety=bool(args.allow_unverified_tool_safety),
-        allowed_providers=frozenset(p.strip().lower() for p in args.allow_provider if p.strip()),
+        allow_unknown_or_paid=False,
+        allow_unverified_tool_safety=False,
+        allowed_providers=frozenset(),
         allow_test_adapters=False,
         default_timeout_seconds=float(args.timeout),
         max_concurrent_workers=16,
@@ -114,15 +101,15 @@ def main(argv: list[str] | None = None) -> int:
     providers = server.orchestrator.list_providers()
     print(f"NEXUS listening on http://{server.bind_host}:{server.bind_port}/ (loopback only)")
     print(f"Database: {server.store.db_path}")
-    print(f"Live unknown/paid execution enabled: {policy.allow_unknown_or_paid}")
-    print(f"Unverified CLI tool/sandbox safety opt-in: {policy.allow_unverified_tool_safety}")
-    print("Providers:")
+    print("Live provider execution: HARD-DISABLED (no-overage cost & tool/workspace safety unverified)")
+    print("Providers (readiness):")
     for p in providers:
-        state = "enabled" if p["execution_enabled"] else f"blocked ({p['block_code']})"
+        readiness = p.get("readiness") or {}
+        overall = readiness.get("overall_status", "not_ready")
+        state = "blocked" if not p["execution_enabled"] else "enabled"
         print(
-            f"  - {p['display_name']} ({p['id']}): availability={p['availability']}, "
-            f"cost={p['cost_policy']}, safety={p['safety_profile']} (verified={p['safety_verified']}), "
-            f"auth_verified={p['auth_verified']}, execution={state}"
+            f"  - {p['display_name']} ({p['id']}): readiness={overall}, ready={readiness.get('ready', False)}, "
+            f"availability={p['availability']}, execution={state} ({p['block_code']})"
         )
 
     try:
