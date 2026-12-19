@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import os
 from pathlib import Path
 import sqlite3
 import threading
@@ -164,7 +165,14 @@ class NexusStore:
 
     def __init__(self, db_path: str | Path) -> None:
         self.db_path = Path(db_path)
-        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        if str(self.db_path) != ":memory:":
+            self.db_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            try:
+                fd = os.open(self.db_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+            except FileExistsError:
+                pass  # Preserve existing database permissions.
+            else:
+                os.close(fd)
         self._lock = threading.RLock()
         self._conn = sqlite3.connect(
             str(self.db_path),

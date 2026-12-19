@@ -33,6 +33,12 @@ python3 -m nexus --db data/nexus.db
 # is explicitly rejected with exit code 2.
 ```
 
+Storage: On POSIX, a new database is requested with mode `0600` and its new
+immediate directory with `0700` (subject to umask). Existing files and
+directories are not chmodded or moved. Ancestor directories, SQLite sidecars,
+symlinks, ACLs, sync and backups can affect access; other platforms differ.
+This is not encryption or an isolation boundary. Verify your chosen location.
+
 Run the offline test suite (uses explicitly test-only fake adapters; makes zero live calls):
 
 ```bash
