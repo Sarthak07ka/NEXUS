@@ -62,6 +62,8 @@ The helper accepts up to 12,000 UTF-8 input bytes, generates at most 256 tokens,
 
 This is one model. ChatGPT, Codex, Antigravity, Gemini, and Claude have no connected execution path. The outstanding acceptance test needs two independently connected real providers, each with verified no-overage cost and tool/workspace confinement. Both must complete distinct assignments in one shared conversation, with attributed replies and verified per-target prompt isolation. Multiple roles using Apple's model and offline fakes cannot satisfy that test.
 
+Ollama with `qwen3:4b` is an offline-reviewed candidate for a second independent local integration. It has no production registration or execution path. [Ollama setup and conformance plan](docs/ollama-local-conformance.md)
+
 ## Provider Matrix & Least-Privilege CLI Review
 
 External CLI detection checks binary existence via `shutil.which` only. NEXUS never runs live auth probes, network calls, or credential setup, and **never assumes a sandbox works without local verification**.
