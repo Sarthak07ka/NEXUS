@@ -43,3 +43,30 @@ Use explicit deadlines and one in-flight request per Ollama runtime initially. P
 | Failure isolation | Force one runtime to fail while the other completes. Check for one attributed success, one attributed failure and a partial run. Verify shutdown and a fresh verified startup. |
 
 A plausible model reply cannot prove prompt isolation or process identity. Retain explicit evidence from the handoff and the operating system. Report the observations with their scope. Local generation can still use hardware resources, and conversation storage, host access, model provenance, logging and egress controls affect privacy and security. This plan establishes no privacy, isolation, or cost guarantee. ChatGPT, Codex, Antigravity, Gemini and Claude remain hard-disabled for execution. A successful offline rehearsal does not pass the real two-provider test.
+
+## Standalone macOS synthetic check
+
+The standalone harness is `tools/ollama_synthetic_check.py`. It is outside NEXUS production and never starts, configures, or stops Ollama. It uses the already designated test endpoint `127.0.0.1:15523`. Its two fixed cases check one arithmetic digit and one word recalled from synthetic history. The operator supplies only a PID, version and digests. There is no prompt, host, executable, model, or credential argument.
+
+**Observed so far (operator-reported; not reproduced by the harness):** The pulled `qwen3:4b` reports Q4_K_M, thinking enabled by default, and a Go template that ends a final user turn with the assistant prefix and an open `<think>`. Upstream Qwen's tokenizer configuration emits `<|im_start|>assistant\n<think>\n\n</think>\n\n` for `enable_thinking=false`. The operator tried two bounded arithmetic smokes on the owned listener, outside NEXUS. Default templating with `think:false` and a raw upstream-style empty-think prefix both returned reasoning-like text and hit the 32-token ceiling instead of returning the exact digit. Both failed the output-mode and exact-answer checks. These observations leave effective-input equivalence and model quality unresolved. [Upstream tokenizer configuration](https://huggingface.co/Qwen/Qwen3-4B/blob/main/tokenizer_config.json) · [Qwen3-4B model card](https://huggingface.co/Qwen/Qwen3-4B)
+
+The candidate raw fixture uses the upstream-style empty-think assistant prefix, explicit `think:false` and temperature 0 to make the two smoke expectations narrow. This differs from the upstream non-thinking sampling recommendations of temperature 0.7, top-p 0.8, top-k 20 and min-p 0. Review the reported Go template and actual tokenizer alongside the upstream template. If independently rendered reference bytes differ, the harness stops before HTTP. Matching those digests establishes a comparison of renders, while effective token input still requires observation in the pinned runtime.
+
+Before any separately authorized run:
+
+1. Independently establish and maintain exclusive control of the macOS listener and its connection path. Verify the approved executable and its dependencies, controlled model store and blob digests, cloud-disabled settings and enforced egress and peer-access policy. The harness only samples visible listener PID/address, process start time and executable-file hash before and after requests. It cannot establish socket-level peer identity, close a listener-replacement race, verify the process image in memory, or compensate for incomplete OS process visibility. Do not run if any of these preconditions are unresolved.
+2. Record independent pins for the approved Ollama executable SHA-256 and version, approved model manifest SHA-256, and SHA-256 of the exact UTF-8 Go template reported for the verified artifact. Use independently established artifact evidence rather than trusting metadata served by the listener. Produce independent byte-exact references for both fixed cases with the pinned Qwen tokenizer and template, using non-thinking mode and the generation prefix. Exclude reasoning from history. Hash the rendered UTF-8 bytes without adding or stripping newlines. Never derive reference pins from the harness's own candidate strings.
+3. Review the strict response contract against the pinned release. The harness accepts only a completed non-streaming JSON response with an unambiguous exact final answer after trimming whitespace, expected model label, and positive generation count of at most 32. Token-limit completion, nonempty reasoning, unexpected fields and mismatches fail visibly. Metadata requests have five-second deadlines and 128 KiB body caps. Generation has a 45-second deadline and 32 KiB body cap per case. It stops at the first failure without retry or fallback.
+4. Only after the review, invoke from the repository root with independently obtained pins:
+
+```bash
+python3 -m tools.ollama_synthetic_check --run-synthetic \
+  --pid PID --version VERSION \
+  --runtime-sha256 APPROVED_BINARY_SHA256 \
+  --manifest-sha256 APPROVED_MANIFEST_SHA256 \
+  --template-sha256 REPORTED_ARTIFACT_TEMPLATE_SHA256 \
+  --single-render-sha256 INDEPENDENT_SINGLE_RENDER_SHA256 \
+  --history-render-sha256 INDEPENDENT_HISTORY_RENDER_SHA256
+```
+
+A pass would cover only these synthetic cases and the sampled metadata. NEXUS Ollama execution remains hard-disabled. Independent runtime security evidence, effective-input instrumentation, broader output-mode and quality checks, and real concurrent Apple-local/Ollama conformance remain separate gates.
