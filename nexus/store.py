@@ -15,8 +15,11 @@ from .models import (
     DEFAULT_MAX_CONTEXT_CHARS,
     DEFAULT_MAX_CONTEXT_MESSAGES,
     DEFAULT_MAX_CONTEXT_MESSAGE_CHARS,
+    SHARED_ASSIGNMENT_CONTEXT_DISCLOSURE,
     STATUS_COMPLETED,
+    build_assignment_preview,
     compute_context_fingerprint,
+    format_assignment_display_content,
     format_prior_context_block,
     new_id,
     sha256_text,
@@ -34,6 +37,28 @@ class StaleContextError(Exception):
         super().__init__(
             "Conversation context changed since the preview was loaded. "
             "Review the refreshed context before resending."
+        )
+
+
+class StaleAssignmentError(Exception):
+    """Raised when submitted targets, assignments, or context snapshot no longer match preview."""
+
+    def __init__(
+        self,
+        *,
+        expected_context_fingerprint: str,
+        expected_assignment_fingerprint: str,
+        current_preview: dict[str, Any],
+        reason: str,
+    ) -> None:
+        self.expected_context_fingerprint = expected_context_fingerprint
+        self.expected_assignment_fingerprint = expected_assignment_fingerprint
+        self.current_preview = current_preview
+        self.reason = reason
+        super().__init__(
+            f"Assignment preview is stale ({reason}). "
+            "No message was saved and no provider was called. Review the refreshed exact "
+            "per-target preview before resending."
         )
 
 SCHEMA_SQL = """
@@ -990,6 +1015,221 @@ class NexusStore:
             "finished_at": None,
         }
         return user_msg, run, snapshot
+
+    def begin_assignment_dispatch(
+        self,
+        *,
+        conversation_id: str,
+        assignments_ordered: list[tuple[str, str, str]],
+        expected_context_fingerprint: str,
+        expected_assignment_fingerprint: str,
+        max_context_messages: int = DEFAULT_MAX_CONTEXT_MESSAGES,
+        max_context_chars: int = DEFAULT_MAX_CONTEXT_CHARS,
+        max_context_message_chars: int = DEFAULT_MAX_CONTEXT_MESSAGE_CHARS,
+    ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any]]:
+        """Atomically verify context + assignment fingerprints, persist trigger message, and create run."""
+        expected_ctx_fp = (expected_context_fingerprint or "").strip()
+        expected_asg_fp = (expected_assignment_fingerprint or "").strip()
+        if not expected_ctx_fp:
+            raise ValueError("expected_context_fingerprint is required for assignment dispatch.")
+        if not expected_asg_fp:
+            raise ValueError("expected_assignment_fingerprint is required for assignment dispatch.")
+        if not assignments_ordered:
+            raise ValueError("At least one target assignment is required.")
+
+        msg_id = new_id("msg")
+        run_id = new_id("run")
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute("BEGIN IMMEDIATE")
+            try:
+                conv_row = self._conn.execute(
+                    "SELECT * FROM conversations WHERE id = ?",
+                    (conversation_id,),
+                ).fetchone()
+                if conv_row is None:
+                    raise KeyError(f"Conversation '{conversation_id}' not found.")
+
+                snapshot = self._build_context_snapshot_locked(
+                    conversation_id,
+                    max_messages=max_context_messages,
+                    max_chars=max_context_chars,
+                    max_message_chars=max_context_message_chars,
+                )
+                preview = build_assignment_preview(snapshot, assignments_ordered)
+                ctx_match = hmac.compare_digest(
+                    preview["context_fingerprint"].encode("utf-8"),
+                    expected_ctx_fp.encode("utf-8"),
+                )
+                asg_match = hmac.compare_digest(
+                    preview["assignment_fingerprint"].encode("utf-8"),
+                    expected_asg_fp.encode("utf-8"),
+                )
+                if not ctx_match or not asg_match:
+                    if not ctx_match and not asg_match:
+                        reason = "context_and_assignments_changed"
+                    elif not ctx_match:
+                        reason = "context_changed"
+                    else:
+                        reason = "assignments_or_targets_changed"
+                    raise StaleAssignmentError(
+                        expected_context_fingerprint=expected_ctx_fp,
+                        expected_assignment_fingerprint=expected_asg_fp,
+                        current_preview=preview,
+                        reason=reason,
+                    )
+
+                targets = preview["targets"]
+                per_target = preview["per_target"]
+                display_content = format_assignment_display_content(per_target)
+                ctx_summary = summarize_context_snapshot(snapshot)
+                msg_meta = {
+                    "dispatch_mode": "assignments",
+                    "assignment_fingerprint": preview["assignment_fingerprint"],
+                    "context_snapshot": ctx_summary,
+                    "shared_context_disclosure": SHARED_ASSIGNMENT_CONTEXT_DISCLOSURE,
+                    "assignments": [
+                        {
+                            "provider_id": item["provider_id"],
+                            "provider_name": item["provider_name"],
+                            "assignment_text": item["assignment_text"],
+                            "assignment_sha256": item["assignment_sha256"],
+                            "outgoing_sha256": item["outgoing_sha256"],
+                            "outgoing_chars": item["outgoing_chars"],
+                        }
+                        for item in per_target
+                    ],
+                }
+
+                self._conn.execute(
+                    """
+                    INSERT INTO messages (
+                        id, conversation_id, role, sender_id, sender_name, content,
+                        status, targets_json, parent_message_id, provenance_json,
+                        metadata_json, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        msg_id,
+                        conversation_id,
+                        "user",
+                        "user",
+                        "You (Assignments)",
+                        display_content,
+                        STATUS_COMPLETED,
+                        _dumps(targets),
+                        None,
+                        None,
+                        _dumps(msg_meta),
+                        now,
+                    ),
+                )
+
+                if conv_row["title"] == "New NEXUS conversation":
+                    names = ", ".join(item["provider_name"] for item in per_target)
+                    snippet = f"Assignments ({len(per_target)}): {names}"[:60]
+                    self._conn.execute(
+                        "UPDATE conversations SET title = ?, updated_at = ? WHERE id = ?",
+                        (snippet, now, conversation_id),
+                    )
+                    self._append_event_locked(
+                        event_type="conversation.renamed",
+                        actor="user",
+                        conversation_id=conversation_id,
+                        payload={"title": snippet},
+                    )
+                else:
+                    self._conn.execute(
+                        "UPDATE conversations SET updated_at = ? WHERE id = ?",
+                        (now, conversation_id),
+                    )
+
+                self._append_event_locked(
+                    event_type="message.user",
+                    actor="user",
+                    conversation_id=conversation_id,
+                    payload={
+                        "message_id": msg_id,
+                        "role": "user",
+                        "sender_id": "user",
+                        "dispatch_mode": "assignments",
+                        "status": STATUS_COMPLETED,
+                        "targets": targets,
+                        "target_count": len(targets),
+                        "assignment_fingerprint": preview["assignment_fingerprint"],
+                        "context_included_count": ctx_summary["included_count"],
+                        "context_cutoff_rowid": ctx_summary["cutoff_rowid"],
+                    },
+                )
+
+                self._conn.execute(
+                    """
+                    INSERT INTO dispatch_runs (
+                        id, conversation_id, trigger_message_id, kind,
+                        requested_targets_json, status, started_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        run_id,
+                        conversation_id,
+                        msg_id,
+                        "assignments",
+                        _dumps(targets),
+                        "running",
+                        now,
+                    ),
+                )
+                self._append_event_locked(
+                    event_type="dispatch.started",
+                    actor="nexus",
+                    conversation_id=conversation_id,
+                    run_id=run_id,
+                    payload={
+                        "kind": "assignments",
+                        "trigger_message_id": msg_id,
+                        "targets": targets,
+                        "target_count": len(targets),
+                        "assignment_fingerprint": preview["assignment_fingerprint"],
+                        "assignment_hashes": {
+                            item["provider_id"]: {
+                                "assignment_sha256": item["assignment_sha256"],
+                                "outgoing_sha256": item["outgoing_sha256"],
+                            }
+                            for item in per_target
+                        },
+                        "context_snapshot": ctx_summary,
+                    },
+                )
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
+
+        user_msg = {
+            "id": msg_id,
+            "conversation_id": conversation_id,
+            "role": "user",
+            "sender_id": "user",
+            "sender_name": "You (Assignments)",
+            "content": display_content,
+            "status": STATUS_COMPLETED,
+            "targets": targets,
+            "parent_message_id": None,
+            "provenance": None,
+            "metadata": msg_meta,
+            "created_at": now,
+        }
+        run = {
+            "id": run_id,
+            "conversation_id": conversation_id,
+            "trigger_message_id": msg_id,
+            "kind": "assignments",
+            "requested_targets": targets,
+            "status": "running",
+            "started_at": now,
+            "finished_at": None,
+        }
+        return user_msg, run, preview
 
     def get_conversation_snapshot(self, conversation_id: str) -> dict[str, Any] | None:
         conv = self.get_conversation(conversation_id)

@@ -48,6 +48,10 @@ const state = {
   selectedTargets: new Set(),
   handoffSource: null,
   selectedProviderDetailId: null,
+  dispatchMode: "shared", // "shared" | "assignments"
+  assignmentDrafts: {}, // { [providerId]: string }
+  assignmentPreview: null,
+  assignmentPreviewSignature: null,
   contextPreview: null,
   contextPreviewOpen: true,
   contextMayBeStale: false,
@@ -75,6 +79,12 @@ const dom = {
   targetChips: document.getElementById("targetChips"),
   selectAllTargetsBtn: document.getElementById("selectAllTargetsBtn"),
   clearTargetsBtn: document.getElementById("clearTargetsBtn"),
+  modeSharedBtn: document.getElementById("modeSharedBtn"),
+  modeAssignmentsBtn: document.getElementById("modeAssignmentsBtn"),
+  modeHint: document.getElementById("modeHint"),
+  composerArea: document.querySelector(".composer-area"),
+  assignmentDisclosure: document.getElementById("assignmentDisclosure"),
+  assignmentInputs: document.getElementById("assignmentInputs"),
   resolvedTargetsHint: document.getElementById("resolvedTargetsHint"),
   contextDisclosureSummary: document.getElementById("contextDisclosureSummary"),
   refreshContextPreviewBtn: document.getElementById("refreshContextPreviewBtn"),
@@ -288,11 +298,93 @@ function parseMentionsFromInput(text) {
 }
 
 function getEffectiveTargets() {
+  if (state.dispatchMode === "assignments" && !state.handoffSource) {
+    return Array.from(state.selectedTargets).sort();
+  }
   const combined = Array.from(state.selectedTargets);
   for (const m of parseMentionsFromInput(dom.promptInput.value)) {
     if (!combined.includes(m)) combined.push(m);
   }
   return combined;
+}
+
+function getCurrentAssignmentsMap() {
+  const map = {};
+  const targets = Array.from(state.selectedTargets).sort();
+  for (const pid of targets) {
+    map[pid] = (state.assignmentDrafts[pid] || "").trim();
+  }
+  return map;
+}
+
+function computeAssignmentsSignature(map) {
+  const keys = Object.keys(map).sort();
+  return JSON.stringify(keys.map((k) => [k, map[k]]));
+}
+
+function isAssignmentPreviewFresh() {
+  if (!state.assignmentPreview || !state.assignmentPreviewSignature) return false;
+  if (state.contextMayBeStale) return false;
+  const currentSig = computeAssignmentsSignature(getCurrentAssignmentsMap());
+  return currentSig === state.assignmentPreviewSignature;
+}
+
+function renderModeUI() {
+  const inHandoff = Boolean(state.handoffSource);
+  const inAssignments = !inHandoff && state.dispatchMode === "assignments";
+  dom.modeSharedBtn.disabled = inHandoff;
+  dom.modeAssignmentsBtn.disabled = inHandoff;
+  dom.modeSharedBtn.classList.toggle("active", !inAssignments);
+  dom.modeAssignmentsBtn.classList.toggle("active", inAssignments);
+  dom.modeSharedBtn.setAttribute("aria-selected", !inAssignments ? "true" : "false");
+  dom.modeAssignmentsBtn.setAttribute("aria-selected", inAssignments ? "true" : "false");
+  dom.composerArea.classList.toggle("assignments-mode", inAssignments);
+  dom.assignmentDisclosure.classList.toggle("hidden", !inAssignments);
+  dom.assignmentInputs.classList.toggle("hidden", !inAssignments);
+
+  if (inHandoff) {
+    dom.modeHint.textContent = "Targeted handoff overrides mode";
+    dom.sendBtn.textContent = "Send Handoff";
+  } else if (inAssignments) {
+    dom.modeHint.textContent = "Distinct task per selected agent (isolated new assignments)";
+    dom.sendBtn.textContent = "Send Assignments";
+    renderAssignmentInputs();
+  } else {
+    dom.modeHint.textContent = "Same prompt to all selected targets";
+    dom.sendBtn.textContent = "Send";
+  }
+}
+
+function renderAssignmentInputs() {
+  dom.assignmentInputs.textContent = "";
+  const targets = Array.from(state.selectedTargets).sort();
+  if (!targets.length) {
+    dom.assignmentInputs.appendChild(
+      el("div", "resolved-hint", "Select 1 or more target providers above to assign distinct tasks.")
+    );
+    return;
+  }
+  for (const pid of targets) {
+    const provider = state.providers.find((p) => p.id === pid);
+    const displayName = provider ? provider.display_name : pid;
+    const row = el("div", "assignment-row");
+    const label = el("label", "assignment-row-label");
+    const dot = el("span", "provider-dot");
+    dot.style.background = providerColor(pid);
+    label.appendChild(dot);
+    label.appendChild(el("span", "", `${displayName} (${pid})`));
+    const ta = document.createElement("textarea");
+    ta.rows = 2;
+    ta.placeholder = `Distinct task for ${displayName}...`;
+    ta.value = state.assignmentDrafts[pid] || "";
+    ta.addEventListener("input", () => {
+      state.assignmentDrafts[pid] = ta.value;
+      renderContextDisclosure();
+    });
+    row.appendChild(label);
+    row.appendChild(ta);
+    dom.assignmentInputs.appendChild(row);
+  }
 }
 
 function renderTargetChips() {
@@ -311,6 +403,10 @@ function renderTargetChips() {
       }
       renderTargetChips();
       renderResolvedTargetsHint();
+      if (state.dispatchMode === "assignments" && !state.handoffSource) {
+        renderAssignmentInputs();
+        renderContextDisclosure();
+      }
     });
     const dot = el("span", "provider-dot");
     dot.style.background = providerColor(p.id);
@@ -333,15 +429,19 @@ function renderResolvedTargetsHint() {
     const p = state.providers.find((x) => x.id === id);
     return p ? p.display_name : id;
   });
-  dom.resolvedTargetsHint.textContent = `Next dispatch (${targets.length} concurrent target${targets.length === 1 ? "" : "s"}): ${names.join(", ")}`;
+  if (state.dispatchMode === "assignments" && !state.handoffSource) {
+    dom.resolvedTargetsHint.textContent = `Assignment targets (${targets.length} concurrent, isolated new tasks): ${names.join(", ")}`;
+  } else {
+    dom.resolvedTargetsHint.textContent = `Next dispatch (${targets.length} concurrent target${targets.length === 1 ? "" : "s"}): ${names.join(", ")}`;
+  }
 }
 
 function renderHandoffBanner() {
   if (!state.handoffSource) {
     dom.handoffBanner.classList.add("hidden");
-    dom.sendBtn.textContent = "Send";
     dom.promptInput.placeholder =
       "Message selected providers (or use @antigravity @claude @gemini @codex)... Shift+Enter for newline";
+    renderModeUI();
     renderContextDisclosure();
     return;
   }
@@ -349,9 +449,69 @@ function renderHandoffBanner() {
   dom.handoffBanner.classList.remove("hidden");
   dom.handoffBannerTitle.textContent = `Targeted Handoff from ${src.sender_name} (${src.id})`;
   dom.handoffBannerSource.textContent = (src.content || "").slice(0, 180);
-  dom.sendBtn.textContent = "Send Handoff";
   dom.promptInput.placeholder = "Optional instruction for the target providers receiving this handoff...";
+  renderModeUI();
   renderContextDisclosure();
+}
+
+function renderAssignmentPreviewDisclosure() {
+  const currentMap = getCurrentAssignmentsMap();
+  const targets = Object.keys(currentMap);
+  const allFilled = targets.length > 0 && targets.every((k) => Boolean(currentMap[k]));
+  const preview = state.assignmentPreview;
+  const fresh = isAssignmentPreviewFresh();
+
+  dom.refreshContextPreviewBtn.disabled = !allFilled;
+  dom.refreshContextPreviewBtn.textContent = "Preview exact outgoing";
+
+  if (!preview) {
+    dom.contextDisclosureSummary.textContent = allFilled
+      ? "Exact per-target outgoing preview not loaded yet — click 'Preview exact outgoing' before sending."
+      : "Enter a distinct non-empty task for every selected target, then click 'Preview exact outgoing'.";
+    dom.toggleContextPreviewBtn.disabled = true;
+    dom.toggleContextPreviewBtn.setAttribute("aria-expanded", "false");
+    dom.contextPreviewPanel.classList.add("hidden");
+    return;
+  }
+
+  const ctxShort = preview.context_fingerprint ? preview.context_fingerprint.slice(0, 12) : "none";
+  const asgShort = preview.assignment_fingerprint ? preview.assignment_fingerprint.slice(0, 12) : "none";
+  const statusNote = !fresh
+    ? "OUT OF DATE (targets, assignments, or history changed) — click 'Preview exact outgoing' before sending"
+    : "exact preview bound to current targets, assignments & snapshot";
+  dom.contextDisclosureSummary.textContent = `Assignment preview ctx:${ctxShort} · asg:${asgShort} · ${preview.targets.length} target${preview.targets.length === 1 ? "" : "s"} · ${statusNote}`;
+
+  dom.toggleContextPreviewBtn.disabled = false;
+  dom.toggleContextPreviewBtn.setAttribute("aria-expanded", state.contextPreviewOpen ? "true" : "false");
+  dom.toggleContextPreviewBtn.textContent = state.contextPreviewOpen
+    ? "Hide exact outgoing"
+    : "Show exact outgoing";
+
+  if (!state.contextPreviewOpen) {
+    dom.contextPreviewPanel.classList.add("hidden");
+    return;
+  }
+  dom.contextPreviewPanel.classList.remove("hidden");
+  dom.contextPreviewPanel.textContent = "";
+  dom.contextPreviewPanel.appendChild(
+    el(
+      "div",
+      "context-preview-meta",
+      `context_fingerprint=${preview.context_fingerprint} | assignment_fingerprint=${preview.assignment_fingerprint} | cutoff_rowid=${preview.context_preview.cutoff_rowid}`
+    )
+  );
+  for (const item of preview.per_target || []) {
+    const block = el("div", "preview-target-block");
+    block.appendChild(
+      el(
+        "div",
+        "context-preview-meta",
+        `TO ${item.provider_name} (${item.provider_id}) | assignment_sha256=${item.assignment_sha256.slice(0, 12)} | outgoing_sha256=${item.outgoing_sha256.slice(0, 12)} | ${item.outgoing_chars} chars`
+      )
+    );
+    block.appendChild(el("pre", "context-preview-exact", item.outgoing_prompt));
+    dom.contextPreviewPanel.appendChild(block);
+  }
 }
 
 function renderContextDisclosure() {
@@ -364,6 +524,11 @@ function renderContextDisclosure() {
     dom.contextPreviewPanel.classList.add("hidden");
     return;
   }
+  if (state.dispatchMode === "assignments") {
+    renderAssignmentPreviewDisclosure();
+    return;
+  }
+  dom.refreshContextPreviewBtn.textContent = "Refresh preview";
   const preview = state.contextPreview;
   if (!state.activeConversationId || !preview) {
     dom.contextDisclosureSummary.textContent =
@@ -422,6 +587,46 @@ function renderContextDisclosure() {
       exactText || "(empty — no prior completed context will be prepended to your next prompt)"
     )
   );
+}
+
+async function loadAssignmentPreview() {
+  clearNotice();
+  const map = getCurrentAssignmentsMap();
+  const targets = Object.keys(map);
+  if (!targets.length) {
+    showNotice("Select at least one target provider for assignments.", "error");
+    return null;
+  }
+  const empty = targets.filter((pid) => !map[pid]);
+  if (empty.length) {
+    showNotice(`Enter a non-empty task for: ${empty.join(", ")}`, "error");
+    return null;
+  }
+  if (!state.activeConversationId) {
+    const created = await apiRequest("/api/conversations", { method: "POST", body: {} });
+    state.activeConversationId = created.conversation.id;
+    state.contextPreview = created.context_preview || null;
+    state.contextMayBeStale = false;
+    dom.renameConvBtn.disabled = false;
+    dom.deleteConvBtn.disabled = false;
+    await loadConversations();
+  }
+  try {
+    const data = await apiRequest(
+      `/api/conversations/${encodeURIComponent(state.activeConversationId)}/assignment-preview`,
+      { method: "POST", body: { assignments: map } }
+    );
+    state.assignmentPreview = data.assignment_preview;
+    state.assignmentPreviewSignature = computeAssignmentsSignature(map);
+    state.contextPreview = data.assignment_preview.context_preview || state.contextPreview;
+    state.contextPreviewOpen = true;
+    state.contextMayBeStale = false;
+    renderContextDisclosure();
+    return state.assignmentPreview;
+  } catch (err) {
+    showNotice(err.message, "error");
+    return null;
+  }
 }
 
 async function loadContextPreview() {
@@ -498,6 +703,9 @@ function renderTimeline() {
     authorGroup.appendChild(el("span", "message-author", msg.sender_name));
     if (msg.role === "assistant") {
       authorGroup.appendChild(statusBadge(msg.status));
+      if (msg.metadata && msg.metadata.dispatch_mode === "assignments") {
+        authorGroup.appendChild(el("span", "badge badge-info", "assignment"));
+      }
       if (msg.metadata && msg.metadata.is_test_only) {
         authorGroup.appendChild(el("span", "badge badge-info", "TEST-ONLY"));
       }
@@ -527,7 +735,24 @@ function renderTimeline() {
       card.appendChild(box);
     }
 
-    card.appendChild(el("div", "message-body", msg.content));
+    if (msg.metadata && msg.metadata.dispatch_mode === "assignments" && Array.isArray(msg.metadata.assignments)) {
+      const list = el("div", "assignment-list");
+      for (const item of msg.metadata.assignments) {
+        const cardItem = el("div", "assignment-item");
+        cardItem.style.borderLeftColor = providerColor(item.provider_id);
+        const itemHead = el("div", "assignment-item-head");
+        itemHead.appendChild(el("span", "", `→ ${item.provider_name} (${item.provider_id})`));
+        itemHead.appendChild(
+          el("span", "assignment-item-hash", `task:${String(item.assignment_sha256 || "").slice(0, 10)}`)
+        );
+        cardItem.appendChild(itemHead);
+        cardItem.appendChild(el("div", "assignment-item-body", item.assignment_text));
+        list.appendChild(cardItem);
+      }
+      card.appendChild(list);
+    } else {
+      card.appendChild(el("div", "message-body", msg.content));
+    }
 
     const footer = el("div", "message-footer");
     const metaLeft = el("div", "message-meta-left");
@@ -537,6 +762,9 @@ function renderTimeline() {
     }
     if (msg.metadata && typeof msg.metadata.error_code === "string" && msg.metadata.error_code) {
       metaLeft.appendChild(el("span", "", `code:${msg.metadata.error_code}`));
+    }
+    if (msg.role === "user" && msg.metadata && msg.metadata.assignment_fingerprint) {
+      metaLeft.appendChild(el("span", "", `asg:${String(msg.metadata.assignment_fingerprint).slice(0, 10)}`));
     }
     if (msg.role === "user" && msg.metadata && msg.metadata.context_snapshot) {
       const cs = msg.metadata.context_snapshot;
@@ -669,6 +897,8 @@ async function selectConversation(conversationId, options = {}) {
   state.activeConversationId = conversationId;
   if (!preservePreviewOpen || isDifferentConversation) {
     state.contextPreviewOpen = true;
+    state.assignmentPreview = null;
+    state.assignmentPreviewSignature = null;
   }
   state.handoffSource = null;
   renderHandoffBanner();
@@ -728,6 +958,8 @@ async function deleteActiveConversation() {
     state.snapshot = null;
     state.handoffSource = null;
     state.contextPreview = null;
+    state.assignmentPreview = null;
+    state.assignmentPreviewSignature = null;
     state.contextPreviewOpen = true;
     dom.renameConvBtn.disabled = true;
     dom.deleteConvBtn.disabled = true;
@@ -747,6 +979,75 @@ async function handleSubmit(event) {
 
   const text = dom.promptInput.value.trim();
   const targets = getEffectiveTargets();
+  if (!state.handoffSource && state.dispatchMode === "assignments") {
+    const map = getCurrentAssignmentsMap();
+    const asgTargets = Object.keys(map);
+    if (!asgTargets.length) {
+      showNotice("Select at least one target provider for assignments.", "error");
+      return;
+    }
+    const empty = asgTargets.filter((pid) => !map[pid]);
+    if (empty.length) {
+      showNotice(`Enter a non-empty task for: ${empty.join(", ")}`, "error");
+      return;
+    }
+    if (!isAssignmentPreviewFresh()) {
+      showNotice(
+        "Review the exact outgoing content per target first: click 'Preview exact outgoing' (your targets, assignments, or conversation history changed).",
+        "error"
+      );
+      return;
+    }
+    dom.sendBtn.disabled = true;
+    try {
+      const convId = state.activeConversationId;
+      await apiRequest(`/api/conversations/${encodeURIComponent(convId)}/assignments`, {
+        method: "POST",
+        body: {
+          assignments: map,
+          expected_context_fingerprint: state.assignmentPreview.context_fingerprint,
+          expected_assignment_fingerprint: state.assignmentPreview.assignment_fingerprint,
+        },
+      });
+      for (const pid of asgTargets) {
+        delete state.assignmentDrafts[pid];
+      }
+      state.assignmentPreview = null;
+      state.assignmentPreviewSignature = null;
+      await loadConversations();
+      await selectConversation(convId, { preservePreviewOpen: true });
+      renderAssignmentInputs();
+    } catch (err) {
+      if (err.code === "stale_assignment_preview" && err.payload && err.payload.assignment_preview) {
+        // Preserve ALL per-agent drafts and force deliberate resend after reviewing refreshed preview.
+        state.assignmentPreview = err.payload.assignment_preview;
+        state.assignmentPreviewSignature = computeAssignmentsSignature(map);
+        state.contextPreview = err.payload.assignment_preview.context_preview || state.contextPreview;
+        state.contextPreviewOpen = true;
+        state.contextMayBeStale = false;
+        renderContextDisclosure();
+        try {
+          const snap = await apiRequest(`/api/conversations/${encodeURIComponent(state.activeConversationId)}`);
+          state.snapshot = snap;
+          state.lastEventId = snap.last_event_id || 0;
+          renderTimeline();
+          renderEvents();
+        } catch {
+          // Primary stale notice remains visible.
+        }
+        showNotice(
+          "Assignment preview was stale — no message was saved and no provider was called. Review the refreshed exact per-target outgoing preview below, then click Send Assignments again.",
+          "error"
+        );
+        return;
+      }
+      showNotice(err.message, "error");
+    } finally {
+      dom.sendBtn.disabled = false;
+    }
+    return;
+  }
+
   if (!state.handoffSource && !text) {
     showNotice("Enter a prompt before sending.", "error");
     return;
@@ -862,8 +1163,24 @@ dom.cancelHandoffBtn.addEventListener("click", () => {
   state.handoffSource = null;
   renderHandoffBanner();
 });
+dom.modeSharedBtn.addEventListener("click", () => {
+  state.dispatchMode = "shared";
+  renderModeUI();
+  renderResolvedTargetsHint();
+  renderContextDisclosure();
+});
+dom.modeAssignmentsBtn.addEventListener("click", () => {
+  state.dispatchMode = "assignments";
+  renderModeUI();
+  renderResolvedTargetsHint();
+  renderContextDisclosure();
+});
 dom.refreshContextPreviewBtn.addEventListener("click", async () => {
-  await loadContextPreview();
+  if (state.dispatchMode === "assignments" && !state.handoffSource) {
+    await loadAssignmentPreview();
+  } else {
+    await loadContextPreview();
+  }
 });
 dom.toggleContextPreviewBtn.addEventListener("click", () => {
   state.contextPreviewOpen = !state.contextPreviewOpen;
@@ -872,10 +1189,18 @@ dom.toggleContextPreviewBtn.addEventListener("click", () => {
 dom.selectAllTargetsBtn.addEventListener("click", () => {
   state.selectedTargets = new Set(state.providers.map((p) => p.id));
   renderTargetChips();
+  if (state.dispatchMode === "assignments" && !state.handoffSource) {
+    renderAssignmentInputs();
+    renderContextDisclosure();
+  }
 });
 dom.clearTargetsBtn.addEventListener("click", () => {
   state.selectedTargets = new Set();
   renderTargetChips();
+  if (state.dispatchMode === "assignments" && !state.handoffSource) {
+    renderAssignmentInputs();
+    renderContextDisclosure();
+  }
 });
 dom.promptInput.addEventListener("input", renderResolvedTargetsHint);
 dom.promptInput.addEventListener("keydown", (e) => {

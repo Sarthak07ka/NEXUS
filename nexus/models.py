@@ -400,3 +400,73 @@ def format_context_prompt(snapshot: dict[str, Any], current_prompt: str) -> str:
     if not block:
         return current_prompt
     return f"{block}\n\n[CURRENT USER PROMPT]\n{current_prompt}"
+
+
+SHARED_ASSIGNMENT_CONTEXT_DISCLOSURE = (
+    "Completed prior assignments and replies from this shared conversation may appear "
+    "in later shared context snapshots. Each selected agent receives only its own new "
+    "assignment plus the disclosed shared prior context below — never the other agents' "
+    "new assignments."
+)
+
+
+def build_assignment_preview(
+    context_snapshot: dict[str, Any],
+    assignments_ordered: list[tuple[str, str, str]],
+) -> dict[str, Any]:
+    """Build deterministic exact per-target outgoing payloads and binding fingerprint.
+
+    `assignments_ordered` is a list of `(provider_id, provider_name, assignment_text)`.
+    """
+    per_target: list[dict[str, Any]] = []
+    for provider_id, provider_name, assignment_text in assignments_ordered:
+        outgoing_prompt = format_context_prompt(context_snapshot, assignment_text)
+        per_target.append(
+            {
+                "provider_id": provider_id,
+                "provider_name": provider_name,
+                "assignment_text": assignment_text,
+                "assignment_sha256": sha256_text(assignment_text),
+                "outgoing_prompt": outgoing_prompt,
+                "outgoing_sha256": sha256_text(outgoing_prompt),
+                "outgoing_chars": len(outgoing_prompt),
+            }
+        )
+
+    targets = [item["provider_id"] for item in per_target]
+    canonical = {
+        "mode": "assignments",
+        "context_fingerprint": context_snapshot["context_fingerprint"],
+        "cutoff_rowid": context_snapshot["cutoff_rowid"],
+        "targets": targets,
+        "per_target": [
+            {
+                "provider_id": item["provider_id"],
+                "assignment_sha256": item["assignment_sha256"],
+                "outgoing_sha256": item["outgoing_sha256"],
+            }
+            for item in per_target
+        ],
+    }
+    encoded = json.dumps(canonical, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    assignment_fingerprint = sha256_text(encoded)
+    return {
+        "mode": "assignments",
+        "conversation_id": context_snapshot.get("conversation_id"),
+        "targets": targets,
+        "context_preview": context_snapshot,
+        "context_fingerprint": context_snapshot["context_fingerprint"],
+        "assignment_fingerprint": assignment_fingerprint,
+        "per_target": per_target,
+        "shared_context_disclosure": SHARED_ASSIGNMENT_CONTEXT_DISCLOSURE,
+    }
+
+
+def format_assignment_display_content(per_target: list[dict[str, Any]]) -> str:
+    """Format an attributed readable summary of per-agent assignments for the shared chat."""
+    sections = []
+    for item in per_target:
+        sections.append(
+            f"[Assignment → {item['provider_name']} ({item['provider_id']})]\n{item['assignment_text']}"
+        )
+    return "\n\n".join(sections)

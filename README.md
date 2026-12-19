@@ -79,7 +79,23 @@ The UI discloses the exact bounded attributed block (`transmitted_context_text`,
 - While drafting, the UI **pins** the loaded preview fingerprint instead of silently replacing it during background polling (it flags when new events arrive and offers a **Refresh preview** button).
 - Inside the SQLite `BEGIN IMMEDIATE` transaction, `store.begin_prompt_dispatch()` recomputes the snapshot and compares fingerprints using `hmac.compare_digest`. If anything changed, it rolls back immediately (**no user message written, no run created, no provider called**) and returns HTTP **`409 stale_context_preview`** with the refreshed `context_preview`.
 - On `409`, the UI preserves the user's draft prompt, opens the refreshed **exact context** panel, and requires the user to deliberately resend.
+- The exact context preview panel opens **by default** when selecting or creating a conversation, stays bounded and scrollable (`max-height: 180px`), and can be collapsed by the user while remaining on that conversation.
 - Targeted handoffs (`POST /api/conversations/{id}/handoff`) continue binding directly to `source_message_id` and its provenance SHA-256 unchanged.
+
+## Per-Agent Assignment Mode (Same Shared Chat)
+
+Alongside **Shared Prompt** mode, NEXUS supports **Per-Agent Assignments** so you can send distinct tasks to any subset of selected providers concurrently **within the same conversation** (never creating separate conversations implicitly) and change which agents are targeted from turn to turn:
+
+- **No cross-leak of new assignments:** Each selected agent receives **only** the explicitly disclosed shared prior completed context snapshot plus **its own** new assignment — never the other agents' new assignments.
+- **Exact per-target preview & dual fingerprint binding:**
+  - `POST /api/conversations/{id}/assignment-preview` (CSRF/Host/Origin protected, zero writes) returns the exact `outgoing_prompt`, `assignment_sha256`, `outgoing_sha256`, and `outgoing_chars` for each selected target, plus **`context_fingerprint`** and **`assignment_fingerprint`** (binding the sorted target list, exact assignment texts, exact outgoing prompts, and atomic shared context snapshot).
+  - `POST /api/conversations/{id}/assignments` requires both `expected_context_fingerprint` and `expected_assignment_fingerprint` and atomically recomputes/verifies both inside a SQLite `BEGIN IMMEDIATE` transaction.
+  - Any mismatch (concurrent completion arrived, targets changed, or task text edited) rolls back immediately (**zero messages, runs, events, or provider calls**) and returns HTTP **`409 stale_assignment_preview`** with the refreshed preview; the UI preserves all per-agent drafts and requires deliberate resend.
+- **Shared-context honesty disclosure:** Both the UI and API explicitly disclose that **completed prior assignments and replies from this shared conversation may appear in later shared context snapshots**.
+- **Validation & attribution:** Empty dicts, whitespace-only tasks, unknown targets, alias collisions (e.g., `antigravity` and `agy` together), and non-string values are rejected (`400`). Completed trigger messages render each target's assigned task individually with its own SHA-256 badge, and replies remain attributed to their provider and run.
+- **Honest limitations:**
+  - Assignments are stored together in one shared conversation timeline; if a task contains sensitive text you never want other agents to see in future turns, use a separate conversation manually (there is no automatic private per-agent history isolation across later turns yet).
+  - Same offline limitations apply: real CLIs (`agy`, `claude`, `gemini`, `codex`) were not found on the development PATH during offline review, live execution fails closed by default (`policy_disabled_by_default` and `cli_safety_unverified`), and ChatGPT remains `unsupported`.
 
 ## Architecture
 
@@ -105,6 +121,7 @@ The UI discloses the exact bounded attributed block (`transmitted_context_text`,
 - Multi-turn context snapshots: empty Turn 1, attributed Turn 2+, strict exclusion of `error`/`timeout`/`unavailable`/`unsupported`/`disabled_policy`/`system`, deterministic `max_context_messages`/`max_context_chars`/`max_context_message_chars` bounds, full-content SHA-256 hashes on truncated messages, and strict cutoff concurrency isolation (in-flight slow run and concurrent fast run never leak into each other).
 - Preview-bound submission: exact `transmitted_context_text` returned verbatim, missing fingerprint rejected (`400`), stale fingerprint race rejected atomically (`409 stale_context_preview`) with zero messages/runs/events written and zero provider calls, empty-conversation fingerprint binding, and exact match on valid resend.
 - Default DB path selection (`macOS` Application Support, `Linux` absolute `XDG_DATA_HOME` and `~/.local/share` fallback, relative `XDG_DATA_HOME` ignored) with `--db` override preserved.
+- Per-agent assignments: 4-provider concurrent dispatch via `threading.Barrier(4)`, byte-for-byte outgoing match against preview, strict zero cross-leak of sibling new assignments, switching target subsets across turns inside one shared conversation, validation of empty/whitespace/unknown/alias-collision/non-string payloads, CSRF + default-registry safety blocking, and `409 stale_assignment_preview` races (both assignment tampering and concurrent history change) with zero writes or provider calls.
 - Targeted handoffs preserve `[NEXUS HANDOFF ENVELOPE]`, SHA-256 hash, and multi-hop lineage chain.
 - Least-privilege CLI argv construction (`shell=False`, no `--dangerously-skip-permissions`, no `bypassPermissions`, no `--yolo`, no `workspace-write`/`danger-full-access`) and fail-closed `cli_safety_unverified` policy gating.
 - 6-provider genuine concurrent dispatch via `threading.Barrier(6)` (no 2-agent limit), fault/timeout isolation, SQLite durability across reopen, HTTP security controls, and `GET /api/conversations/{id}/context-preview`.

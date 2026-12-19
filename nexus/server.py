@@ -19,7 +19,7 @@ from . import __version__
 from .adapters import AdapterRegistry, build_default_registry
 from .models import ExecutionPolicy, default_db_path
 from .orchestrator import DispatchError, NexusOrchestrator
-from .store import NexusStore, StaleContextError
+from .store import NexusStore, StaleAssignmentError, StaleContextError
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ALLOWED_STATIC_FILES: dict[str, tuple[str, str]] = {
@@ -34,6 +34,8 @@ CSRF_PLACEHOLDER = "__NEXUS_CSRF_TOKEN__"
 
 CONV_ROUTE_RE = re.compile(r"^/api/conversations/([a-zA-Z0-9_-]+)$")
 CONV_MESSAGES_RE = re.compile(r"^/api/conversations/([a-zA-Z0-9_-]+)/messages$")
+CONV_ASSIGNMENT_PREVIEW_RE = re.compile(r"^/api/conversations/([a-zA-Z0-9_-]+)/assignment-preview$")
+CONV_ASSIGNMENTS_RE = re.compile(r"^/api/conversations/([a-zA-Z0-9_-]+)/assignments$")
 CONV_HANDOFF_RE = re.compile(r"^/api/conversations/([a-zA-Z0-9_-]+)/handoff$")
 CONV_EVENTS_RE = re.compile(r"^/api/conversations/([a-zA-Z0-9_-]+)/events$")
 CONV_CONTEXT_PREVIEW_RE = re.compile(r"^/api/conversations/([a-zA-Z0-9_-]+)/context-preview$")
@@ -453,6 +455,97 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
             except DispatchError as exc:
                 status = HTTPStatus.NOT_FOUND if "not found" in str(exc).lower() else HTTPStatus.BAD_REQUEST
                 self._send_error_json(status, "dispatch_error", str(exc))
+                return
+            self._send_json(HTTPStatus.OK if wait_flag else HTTPStatus.ACCEPTED, outcome)
+            return
+
+        match = CONV_ASSIGNMENT_PREVIEW_RE.match(path)
+        if match:
+            conv_id = match.group(1)
+            data, ok = self._read_json_body(required=True)
+            if not ok or data is None:
+                return
+            assignments = data.get("assignments")
+            if not isinstance(assignments, dict):
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_assignments",
+                    "assignments must be an object mapping provider_id to task text.",
+                )
+                return
+            try:
+                preview = self.server.orchestrator.preview_assignments(conv_id, assignments)
+            except DispatchError as exc:
+                status = HTTPStatus.NOT_FOUND if "not found" in str(exc).lower() else HTTPStatus.BAD_REQUEST
+                self._send_error_json(status, "assignment_error", str(exc))
+                return
+            self._send_json(HTTPStatus.OK, {"assignment_preview": preview})
+            return
+
+        match = CONV_ASSIGNMENTS_RE.match(path)
+        if match:
+            conv_id = match.group(1)
+            data, ok = self._read_json_body(required=True)
+            if not ok or data is None:
+                return
+            assignments = data.get("assignments")
+            expected_ctx_fp = data.get("expected_context_fingerprint")
+            expected_asg_fp = data.get("expected_assignment_fingerprint")
+            timeout_seconds = data.get("timeout_seconds")
+            wait_flag = bool(data.get("wait", False)) or query.get("wait", ["false"])[0].lower() in ("1", "true")
+            if not isinstance(assignments, dict):
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST,
+                    "invalid_assignments",
+                    "assignments must be an object mapping provider_id to task text.",
+                )
+                return
+            if not isinstance(expected_ctx_fp, str) or not expected_ctx_fp.strip():
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST,
+                    "missing_context_fingerprint",
+                    "expected_context_fingerprint is required; preview assignments first.",
+                )
+                return
+            if not isinstance(expected_asg_fp, str) or not expected_asg_fp.strip():
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST,
+                    "missing_assignment_fingerprint",
+                    "expected_assignment_fingerprint is required; preview assignments first.",
+                )
+                return
+            if timeout_seconds is not None and not isinstance(timeout_seconds, (int, float)):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_timeout", "timeout_seconds must be numeric.")
+                return
+            try:
+                outcome = self.server.orchestrator.dispatch_assignments(
+                    conversation_id=conv_id,
+                    assignments=assignments,
+                    expected_context_fingerprint=expected_ctx_fp,
+                    expected_assignment_fingerprint=expected_asg_fp,
+                    timeout_seconds=timeout_seconds,
+                    wait=wait_flag,
+                )
+            except StaleAssignmentError as exc:
+                self._send_json(
+                    HTTPStatus.CONFLICT,
+                    {
+                        "error": {
+                            "code": "stale_assignment_preview",
+                            "reason": exc.reason,
+                            "message": str(exc),
+                            "expected_context_fingerprint": exc.expected_context_fingerprint,
+                            "expected_assignment_fingerprint": exc.expected_assignment_fingerprint,
+                            "current_context_fingerprint": exc.current_preview["context_fingerprint"],
+                            "current_assignment_fingerprint": exc.current_preview["assignment_fingerprint"],
+                        },
+                        "assignment_preview": exc.current_preview,
+                    },
+                )
+                return
+            except DispatchError as exc:
+                status = HTTPStatus.NOT_FOUND if "not found" in str(exc).lower() else HTTPStatus.BAD_REQUEST
+                self._send_error_json(status, "assignment_error", str(exc))
                 return
             self._send_json(HTTPStatus.OK if wait_flag else HTTPStatus.ACCEPTED, outcome)
             return

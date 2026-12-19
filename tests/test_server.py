@@ -104,12 +104,17 @@ class ServerSecurityAndIntegrationTests(unittest.TestCase):
                     self.assertIn("contextPreviewOpen: true", js)
                     self.assertIn("if (!preservePreviewOpen || isDifferentConversation)", js)
                     self.assertIn("expected_context_fingerprint: expectedFp", js)
+                    self.assertIn("expected_assignment_fingerprint: state.assignmentPreview.assignment_fingerprint", js)
+                    self.assertIn("/assignment-preview", js)
+                    self.assertIn("stale_assignment_preview", js)
                     self.assertIn('setAttribute("aria-expanded"', js)
                 if asset == "/static/styles.css":
                     css = asset_raw.decode("utf-8")
                     self.assertIn(".context-preview-panel", css)
                     self.assertIn("overflow-y: auto", css)
                     self.assertIn("max-height: 180px", css)
+            self.assertIn("Per-Agent Assignments", html_text)
+            self.assertIn("may appear in later shared context", html_text)
 
             # Spoofed Host header blocked.
             status, _, _ = self._req(port, "GET", "/api/status", headers={"Host": "evil.example:80"})
@@ -245,6 +250,51 @@ class ServerSecurityAndIntegrationTests(unittest.TestCase):
                     "chatgpt": "unsupported",
                 },
             )
+            # Verify assignment-preview and assignments endpoints enforce CSRF & safety checks on default registry.
+            status, _, _ = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignment-preview",
+                body={"assignments": {"antigravity": "T1"}},
+            )
+            self.assertEqual(status, 403)
+
+            status, _, raw = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignment-preview",
+                body={"assignments": {"antigravity": "T1", "chatgpt": "T2"}},
+                headers=same_origin,
+            )
+            self.assertEqual(status, 200)
+            asg_preview = json.loads(raw.decode("utf-8"))["assignment_preview"]
+            status, _, raw = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignments",
+                body={
+                    "assignments": {"antigravity": "T1", "chatgpt": "T2"},
+                    "expected_context_fingerprint": asg_preview["context_fingerprint"],
+                    "expected_assignment_fingerprint": asg_preview["assignment_fingerprint"],
+                    "wait": True,
+                },
+                headers=same_origin,
+            )
+            self.assertEqual(status, 200)
+            asg_out = json.loads(raw.decode("utf-8"))
+            self.assertEqual(asg_out["run"]["kind"], "assignments")
+            asg_statuses = {r["provider_id"]: r["status"] for r in asg_out["results"]}
+            self.assertEqual(asg_statuses, {"antigravity": "unavailable", "chatgpt": "unsupported"})
+
+            # Missing/empty assignments rejected with 400.
+            status, _, _ = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignment-preview",
+                body={"assignments": {"antigravity": "   "}},
+                headers=same_origin,
+            )
+            self.assertEqual(status, 400)
         finally:
             self._stop_server(server, thread)
 
@@ -388,6 +438,77 @@ class ServerSecurityAndIntegrationTests(unittest.TestCase):
                 sent_prompt,
                 f"{preview['transmitted_context_text']}\n\n[CURRENT USER PROMPT]\nDeliberate resend",
             )
+
+            # End-to-end per-agent assignments in the SAME conversation with stale race + no cross-leak.
+            asg_tasks = {
+                "antigravity": "HTTP_AGY_SECRET_TASK",
+                "gemini": "HTTP_GEM_SECRET_TASK",
+                "claude": "HTTP_CLA_SECRET_TASK",
+            }
+            status, _, raw = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignment-preview",
+                body={"assignments": asg_tasks},
+                headers=headers,
+            )
+            self.assertEqual(status, 200)
+            asg_prev = json.loads(raw.decode("utf-8"))["assignment_preview"]
+
+            # Missing assignment fingerprint rejected (400).
+            status, _, raw = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignments",
+                body={
+                    "assignments": asg_tasks,
+                    "expected_context_fingerprint": asg_prev["context_fingerprint"],
+                },
+                headers=headers,
+            )
+            self.assertEqual(status, 400)
+            self.assertEqual(json.loads(raw.decode("utf-8"))["error"]["code"], "missing_assignment_fingerprint")
+
+            # Tampered assignment text with old fingerprint rejected (409 stale_assignment_preview).
+            agy_calls_before = len(registry.get("antigravity").calls)  # type: ignore[union-attr]
+            status, _, raw = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignments",
+                body={
+                    "assignments": {**asg_tasks, "antigravity": "TAMPERED_TASK"},
+                    "expected_context_fingerprint": asg_prev["context_fingerprint"],
+                    "expected_assignment_fingerprint": asg_prev["assignment_fingerprint"],
+                    "wait": True,
+                },
+                headers=headers,
+            )
+            self.assertEqual(status, 409)
+            stale_asg = json.loads(raw.decode("utf-8"))
+            self.assertEqual(stale_asg["error"]["code"], "stale_assignment_preview")
+            self.assertEqual(len(registry.get("antigravity").calls), agy_calls_before)  # type: ignore[union-attr]
+
+            # Valid assignment dispatch succeeds concurrently with zero cross-leak.
+            status, _, raw = self._req(
+                port,
+                "POST",
+                f"/api/conversations/{conv_id}/assignments",
+                body={
+                    "assignments": asg_tasks,
+                    "expected_context_fingerprint": asg_prev["context_fingerprint"],
+                    "expected_assignment_fingerprint": asg_prev["assignment_fingerprint"],
+                    "wait": True,
+                },
+                headers=headers,
+            )
+            self.assertEqual(status, 200)
+            asg_result = json.loads(raw.decode("utf-8"))
+            self.assertEqual(asg_result["run"]["status"], "completed")
+            self.assertIn("HTTP_AGY_SECRET_TASK", registry.get("antigravity").calls[-1].prompt)  # type: ignore[union-attr]
+            self.assertNotIn("HTTP_GEM_SECRET_TASK", registry.get("antigravity").calls[-1].prompt)  # type: ignore[union-attr]
+            self.assertNotIn("HTTP_CLA_SECRET_TASK", registry.get("antigravity").calls[-1].prompt)  # type: ignore[union-attr]
+            self.assertIn("HTTP_GEM_SECRET_TASK", registry.get("gemini").calls[-1].prompt)  # type: ignore[union-attr]
+            self.assertNotIn("HTTP_AGY_SECRET_TASK", registry.get("gemini").calls[-1].prompt)  # type: ignore[union-attr]
 
             # Rename and delete conversation.
             status, _, raw = self._req(

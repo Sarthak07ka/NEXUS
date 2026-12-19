@@ -69,6 +69,12 @@
           <div id="handoffBannerSource" class="handoff-banner-source"></div>
         </div>
 
+        <div class="mode-bar" role="tablist" aria-label="Composer dispatch mode">
+          <button id="modeSharedBtn" class="mode-btn active" type="button" role="tab" aria-selected="true">Shared Prompt</button>
+          <button id="modeAssignmentsBtn" class="mode-btn" type="button" role="tab" aria-selected="false">Per-Agent Assignments</button>
+          <span id="modeHint" class="mode-hint">Same prompt to all selected targets</span>
+        </div>
+
         <div class="target-bar">
           <div class="target-bar-label">Targets:</div>
           <div id="targetChips" class="target-chips"></div>
@@ -79,6 +85,12 @@
         </div>
 
         <div id="resolvedTargetsHint" class="resolved-hint"></div>
+
+        <div id="assignmentDisclosure" class="assignment-disclosure hidden">
+          Completed prior assignments and replies from this shared conversation may appear in later shared context snapshots. Each selected agent receives only its own new assignment plus the disclosed shared prior context — never the other agents' new assignments.
+        </div>
+
+        <div id="assignmentInputs" class="assignment-inputs hidden"></div>
 
         <div id="contextDisclosure" class="context-disclosure">
           <div class="context-disclosure-bar">

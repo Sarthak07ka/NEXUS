@@ -21,6 +21,7 @@ from .models import (
     STATUS_ERROR,
     STATUS_UNAVAILABLE,
     STATUS_UNSUPPORTED,
+    build_assignment_preview,
     build_provenance,
     format_context_prompt,
     format_handoff_prompt,
@@ -28,7 +29,7 @@ from .models import (
     summarize_context_snapshot,
     utc_now_iso,
 )
-from .store import NexusStore, StaleContextError
+from .store import NexusStore, StaleAssignmentError, StaleContextError
 
 MENTION_RE = re.compile(r"(?:^|[\s(\[{])@([a-zA-Z0-9][a-zA-Z0-9_-]*)")
 
@@ -116,6 +117,69 @@ class NexusOrchestrator:
             max_chars=self.policy.max_context_chars,
             max_message_chars=self.policy.max_context_message_chars,
         )
+
+    def normalize_assignments(self, assignments: dict[str, str] | None) -> list[tuple[str, str, str]]:
+        """Validate, resolve aliases, and deterministically order per-agent assignments."""
+        if not isinstance(assignments, dict) or not assignments:
+            raise DispatchError("Provide at least one target with a non-empty assignment.")
+
+        normalized_by_pid: dict[str, tuple[str, str]] = {}
+        unknown: list[str] = []
+        empty_targets: list[str] = []
+        duplicates: list[str] = []
+
+        for raw_target, raw_text in assignments.items():
+            if not isinstance(raw_target, str) or not raw_target.strip():
+                raise DispatchError("Assignment target keys must be non-empty strings.")
+            pid = self.registry.resolve_id(raw_target)
+            if pid is None:
+                unknown.append(raw_target)
+                continue
+            if pid in normalized_by_pid:
+                duplicates.append(raw_target)
+                continue
+            if not isinstance(raw_text, str):
+                raise DispatchError(f"Assignment for '{raw_target}' must be a string.")
+            clean_text = raw_text.strip()
+            if not clean_text:
+                empty_targets.append(pid)
+                continue
+            adapter = self.registry.get(pid)
+            display_name = adapter.display_name if adapter else pid
+            normalized_by_pid[pid] = (display_name, clean_text)
+
+        if unknown:
+            raise DispatchError(f"Unknown provider target(s): {', '.join(unknown)}")
+        if duplicates:
+            raise DispatchError(f"Duplicate provider alias target(s): {', '.join(duplicates)}")
+        if empty_targets:
+            raise DispatchError(
+                f"Assignment task must not be empty for: {', '.join(sorted(empty_targets))}"
+            )
+        if not normalized_by_pid:
+            raise DispatchError("Provide at least one target with a non-empty assignment.")
+
+        return [
+            (pid, normalized_by_pid[pid][0], normalized_by_pid[pid][1])
+            for pid in sorted(normalized_by_pid.keys())
+        ]
+
+    def preview_assignments(
+        self,
+        conversation_id: str,
+        assignments: dict[str, str] | None,
+    ) -> dict[str, Any]:
+        """Return exact per-target outgoing payloads and binding fingerprints without writing."""
+        if self.store.get_conversation(conversation_id) is None:
+            raise DispatchError(f"Conversation '{conversation_id}' not found.")
+        ordered = self.normalize_assignments(assignments)
+        snapshot = self.store.capture_context_snapshot(
+            conversation_id,
+            max_messages=self.policy.max_context_messages,
+            max_chars=self.policy.max_context_chars,
+            max_message_chars=self.policy.max_context_message_chars,
+        )
+        return build_assignment_preview(snapshot, ordered)
 
     def _build_blocked_status(self, info: ProviderInfo, block_code: str | None) -> str:
         if info.availability == AVAILABILITY_UNSUPPORTED or block_code == "integration_unsupported":
@@ -210,6 +274,11 @@ class NexusOrchestrator:
         if kind == "handoff" and provenance is not None:
             msg_metadata["handoff_source_message_id"] = provenance.get("source_message_id")
             msg_metadata["handoff_source_provider_name"] = provenance.get("source_provider_name")
+        if kind == "assignments" and request_metadata:
+            msg_metadata["dispatch_mode"] = "assignments"
+            for key in ("assignment_fingerprint", "assignment_prompt_sha256", "outgoing_prompt_sha256"):
+                if key in request_metadata:
+                    msg_metadata[key] = request_metadata[key]
 
         resp_msg = self.store.add_message(
             conversation_id=conversation_id,
@@ -254,6 +323,8 @@ class NexusOrchestrator:
         provenance: dict[str, Any] | None,
         context_messages: list[dict[str, Any]] | None,
         request_metadata: dict[str, Any] | None,
+        per_target_prompts: dict[str, str] | None,
+        per_target_metadata: dict[str, dict[str, Any]] | None,
         timeout_seconds: float,
     ) -> list[dict[str, Any]]:
         worker_count = max(1, min(len(targets), self.policy.max_concurrent_workers))
@@ -266,11 +337,11 @@ class NexusOrchestrator:
                     run_id=run_id,
                     trigger_message_id=trigger_message_id,
                     provider_id=pid,
-                    prompt_text=prompt_text,
+                    prompt_text=(per_target_prompts[pid] if per_target_prompts and pid in per_target_prompts else prompt_text),
                     kind=kind,
                     provenance=provenance,
                     context_messages=context_messages,
-                    request_metadata=request_metadata,
+                    request_metadata=(per_target_metadata[pid] if per_target_metadata and pid in per_target_metadata else request_metadata),
                     timeout_seconds=timeout_seconds,
                 ): pid
                 for pid in targets
@@ -314,6 +385,8 @@ class NexusOrchestrator:
         provenance: dict[str, Any] | None,
         context_messages: list[dict[str, Any]] | None = None,
         request_metadata: dict[str, Any] | None = None,
+        per_target_prompts: dict[str, str] | None = None,
+        per_target_metadata: dict[str, dict[str, Any]] | None = None,
         existing_run: dict[str, Any] | None = None,
         timeout_seconds: float | None,
         wait: bool,
@@ -342,6 +415,8 @@ class NexusOrchestrator:
                 provenance=provenance,
                 context_messages=context_messages,
                 request_metadata=request_metadata,
+                per_target_prompts=per_target_prompts,
+                per_target_metadata=per_target_metadata,
                 timeout_seconds=effective_timeout,
             )
             updated_runs = [r for r in self.store.list_runs(conversation_id) if r["id"] == run["id"]]
@@ -359,6 +434,8 @@ class NexusOrchestrator:
                     provenance=provenance,
                     context_messages=context_messages,
                     request_metadata=request_metadata,
+                    per_target_prompts=per_target_prompts,
+                    per_target_metadata=per_target_metadata,
                     timeout_seconds=effective_timeout,
                 )
             finally:
@@ -447,6 +524,90 @@ class NexusOrchestrator:
             "results": results,
             "targets": resolved_targets,
             "context_snapshot": ctx_summary,
+        }
+
+    def dispatch_assignments(
+        self,
+        *,
+        conversation_id: str,
+        assignments: dict[str, str] | None,
+        expected_context_fingerprint: str | None,
+        expected_assignment_fingerprint: str | None,
+        timeout_seconds: float | None = None,
+        wait: bool = False,
+    ) -> dict[str, Any]:
+        """Dispatch distinct per-agent tasks concurrently with zero cross-leak of new assignments."""
+        ordered = self.normalize_assignments(assignments)
+        clean_ctx_fp = expected_context_fingerprint.strip() if isinstance(expected_context_fingerprint, str) else ""
+        clean_asg_fp = expected_assignment_fingerprint.strip() if isinstance(expected_assignment_fingerprint, str) else ""
+        if not clean_ctx_fp:
+            raise DispatchError("expected_context_fingerprint is required; preview assignments first.")
+        if not clean_asg_fp:
+            raise DispatchError("expected_assignment_fingerprint is required; preview assignments first.")
+
+        effective_timeout = float(
+            self.policy.default_timeout_seconds if timeout_seconds is None else timeout_seconds
+        )
+        if effective_timeout <= 0 or effective_timeout > 300:
+            raise DispatchError("timeout_seconds must be between 0 and 300.")
+
+        try:
+            user_msg, initial_run, preview = self.store.begin_assignment_dispatch(
+                conversation_id=conversation_id,
+                assignments_ordered=ordered,
+                expected_context_fingerprint=clean_ctx_fp,
+                expected_assignment_fingerprint=clean_asg_fp,
+                max_context_messages=self.policy.max_context_messages,
+                max_context_chars=self.policy.max_context_chars,
+                max_context_message_chars=self.policy.max_context_message_chars,
+            )
+        except KeyError as exc:
+            raise DispatchError(str(exc)) from exc
+        except ValueError as exc:
+            raise DispatchError(str(exc)) from exc
+        # StaleAssignmentError propagates intentionally so API returns 409 Conflict.
+
+        context_snapshot = preview["context_preview"]
+        ctx_summary = summarize_context_snapshot(context_snapshot)
+        per_target_prompts = {
+            item["provider_id"]: item["outgoing_prompt"]
+            for item in preview["per_target"]
+        }
+        per_target_metadata = {
+            item["provider_id"]: {
+                "dispatch_mode": "assignments",
+                "assignment_fingerprint": preview["assignment_fingerprint"],
+                "assignment_prompt": item["assignment_text"],
+                "assignment_prompt_sha256": item["assignment_sha256"],
+                "outgoing_prompt_sha256": item["outgoing_sha256"],
+                "context_snapshot": ctx_summary,
+            }
+            for item in preview["per_target"]
+        }
+
+        run, results = self._start_run(
+            conversation_id=conversation_id,
+            trigger_message_id=user_msg["id"],
+            targets=preview["targets"],
+            prompt_text="",
+            kind="assignments",
+            provenance=None,
+            context_messages=context_snapshot["included_messages"],
+            request_metadata=None,
+            per_target_prompts=per_target_prompts,
+            per_target_metadata=per_target_metadata,
+            existing_run=initial_run,
+            timeout_seconds=effective_timeout,
+            wait=wait,
+        )
+        return {
+            "message": user_msg,
+            "run": run,
+            "results": results,
+            "targets": preview["targets"],
+            "context_snapshot": ctx_summary,
+            "assignment_fingerprint": preview["assignment_fingerprint"],
+            "assignment_preview": preview,
         }
 
     def dispatch_handoff(

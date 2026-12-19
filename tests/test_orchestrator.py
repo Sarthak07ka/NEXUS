@@ -19,7 +19,7 @@ from nexus.models import (
     sha256_text,
 )
 from nexus.orchestrator import DispatchError, NexusOrchestrator
-from nexus.store import NexusStore, StaleContextError
+from nexus.store import NexusStore, StaleAssignmentError, StaleContextError
 from nexus.testing.fake_adapters import TestOnlyFakeAdapter
 
 
@@ -508,6 +508,177 @@ class OrchestratorTests(unittest.TestCase):
             alpha.calls[0].prompt,
             f"{refreshed['transmitted_context_text']}\n\n[CURRENT USER PROMPT]\nDraft prompt",
         )
+
+    def test_per_agent_assignments_concurrent_isolated_and_switching_targets(self) -> None:
+        barrier = threading.Barrier(4, timeout=3.0)
+        agy = TestOnlyFakeAdapter("antigravity", "Antigravity [TEST-ONLY]", aliases=("agy",), barrier=barrier, response_text="AGY_DONE")
+        gem = TestOnlyFakeAdapter("gemini", "Gemini [TEST-ONLY]", barrier=barrier, response_text="GEM_DONE")
+        cla = TestOnlyFakeAdapter("claude", "Claude [TEST-ONLY]", barrier=barrier, response_text="CLA_DONE")
+        cod = TestOnlyFakeAdapter("codex", "Codex [TEST-ONLY]", barrier=barrier, response_text="COD_DONE")
+        orch = NexusOrchestrator(
+            store=self.store,
+            registry=AdapterRegistry([agy, gem, cla, cod]),
+            policy=ExecutionPolicy(allow_test_adapters=True),
+        )
+        conv = self.store.create_conversation("Multi-task same chat")
+
+        # Turn 1: distinct tasks to 4 agents concurrently with Barrier(4).
+        tasks = {
+            "antigravity": "TASK_ALPHA_UNIQUE",
+            "gemini": "TASK_BETA_UNIQUE",
+            "claude": "TASK_GAMMA_UNIQUE",
+            "codex": "TASK_DELTA_UNIQUE",
+        }
+        preview = orch.preview_assignments(conv["id"], tasks)
+        self.assertEqual(preview["targets"], ["antigravity", "claude", "codex", "gemini"])
+        self.assertIn("may appear in later shared context", preview["shared_context_disclosure"])
+
+        out1 = orch.dispatch_assignments(
+            conversation_id=conv["id"],
+            assignments=tasks,
+            expected_context_fingerprint=preview["context_fingerprint"],
+            expected_assignment_fingerprint=preview["assignment_fingerprint"],
+            wait=True,
+        )
+        self.assertEqual(out1["run"]["status"], "completed")
+        self.assertEqual(out1["run"]["kind"], "assignments")
+        self.assertEqual(len(self.store.list_conversations()), 1)
+
+        # Verify byte-for-byte outgoing match AND strict zero cross-leak of sibling new assignments.
+        by_target = {item["provider_id"]: item for item in preview["per_target"]}
+        adapters_by_id = {"antigravity": agy, "gemini": gem, "claude": cla, "codex": cod}
+        for pid, adapter in adapters_by_id.items():
+            self.assertEqual(len(adapter.calls), 1)
+            sent = adapter.calls[0].prompt
+            self.assertEqual(sent, by_target[pid]["outgoing_prompt"])
+            self.assertIn(tasks[pid], sent)
+            for other_pid, other_task in tasks.items():
+                if other_pid != pid:
+                    self.assertNotIn(other_task, sent)
+
+        # Verify attribution metadata on trigger message and every reply.
+        snap = self.store.get_conversation_snapshot(conv["id"])
+        assert snap is not None
+        trigger = snap["messages"][0]
+        self.assertEqual(trigger["metadata"]["dispatch_mode"], "assignments")
+        self.assertEqual(trigger["metadata"]["assignment_fingerprint"], preview["assignment_fingerprint"])
+        replies = [m for m in snap["messages"] if m["role"] == "assistant"]
+        self.assertEqual(len(replies), 4)
+        for reply in replies:
+            self.assertEqual(reply["parent_message_id"], trigger["id"])
+            self.assertEqual(reply["metadata"]["dispatch_mode"], "assignments")
+            self.assertEqual(
+                reply["metadata"]["assignment_prompt_sha256"],
+                sha256_text(tasks[reply["sender_id"]]),
+            )
+
+        # Turn 2: switch targets to ONLY {gemini, codex} in the SAME conversation!
+        # Remove barriers so 2-agent call runs independently.
+        gem.barrier = None
+        cod.barrier = None
+        tasks2 = {
+            "gemini": "TURN2_GEM_ONLY",
+            "codex": "TURN2_COD_ONLY",
+        }
+        preview2 = orch.preview_assignments(conv["id"], tasks2)
+        self.assertEqual(preview2["targets"], ["codex", "gemini"])
+        # Shared prior context discloses completed Turn 1 assignments & replies.
+        self.assertIn("TASK_ALPHA_UNIQUE", preview2["context_preview"]["transmitted_context_text"])
+        self.assertIn("AGY_DONE", preview2["context_preview"]["transmitted_context_text"])
+
+        out2 = orch.dispatch_assignments(
+            conversation_id=conv["id"],
+            assignments=tasks2,
+            expected_context_fingerprint=preview2["context_fingerprint"],
+            expected_assignment_fingerprint=preview2["assignment_fingerprint"],
+            wait=True,
+        )
+        self.assertEqual(out2["run"]["status"], "completed")
+        self.assertEqual(len(self.store.list_conversations()), 1)
+        # No cross-leak between Turn 2's NEW assignments!
+        self.assertIn("TURN2_GEM_ONLY", gem.calls[1].prompt)
+        self.assertNotIn("TURN2_COD_ONLY", gem.calls[1].prompt)
+        self.assertIn("TURN2_COD_ONLY", cod.calls[1].prompt)
+        self.assertNotIn("TURN2_GEM_ONLY", cod.calls[1].prompt)
+        # Non-targeted agents were NOT invoked on Turn 2.
+        self.assertEqual(len(agy.calls), 1)
+        self.assertEqual(len(cla.calls), 1)
+
+    def test_assignment_validation_and_stale_preview_races(self) -> None:
+        agy = TestOnlyFakeAdapter("antigravity", "Antigravity [TEST-ONLY]", aliases=("agy",), response_text="OK")
+        gem = TestOnlyFakeAdapter("gemini", "Gemini [TEST-ONLY]", response_text="OK")
+        orch = NexusOrchestrator(
+            store=self.store,
+            registry=AdapterRegistry([agy, gem]),
+            policy=ExecutionPolicy(allow_test_adapters=True),
+        )
+        conv = self.store.create_conversation("Validation & stale assignment")
+
+        # Invalid/empty assignments rejected.
+        for bad in (
+            {},
+            {"antigravity": "   "},
+            {"unknown": "task"},
+            {"antigravity": "A", "agy": "B"},
+            {"antigravity": 123},  # type: ignore[dict-item]
+        ):
+            with self.assertRaises(DispatchError):
+                orch.preview_assignments(conv["id"], bad)
+
+        # Valid preview, then mutate assignment text -> stale assignment error, zero writes/calls.
+        tasks = {"antigravity": "Original task", "gemini": "Other task"}
+        preview = orch.preview_assignments(conv["id"], tasks)
+        with self.assertRaises(StaleAssignmentError) as asg_ctx:
+            orch.dispatch_assignments(
+                conversation_id=conv["id"],
+                assignments={"antigravity": "Tampered task", "gemini": "Other task"},
+                expected_context_fingerprint=preview["context_fingerprint"],
+                expected_assignment_fingerprint=preview["assignment_fingerprint"],
+                wait=True,
+            )
+        self.assertEqual(asg_ctx.exception.reason, "assignments_or_targets_changed")
+        self.assertEqual(len(agy.calls), 0)
+        self.assertEqual(len(self.store.list_messages(conv["id"])), 0)
+        self.assertEqual(len(self.store.list_runs(conv["id"])), 0)
+
+        # Mutate conversation history -> stale context error, zero writes/calls.
+        self.store.add_message(
+            conversation_id=conv["id"],
+            role="assistant",
+            sender_id="gemini",
+            sender_name="Gemini [TEST-ONLY]",
+            content="CONCURRENT_ARRIVAL",
+            status="completed",
+        )
+        msgs_before = len(self.store.list_messages(conv["id"]))
+        runs_before = len(self.store.list_runs(conv["id"]))
+        with self.assertRaises(StaleAssignmentError) as ctx_err:
+            orch.dispatch_assignments(
+                conversation_id=conv["id"],
+                assignments=tasks,
+                expected_context_fingerprint=preview["context_fingerprint"],
+                expected_assignment_fingerprint=preview["assignment_fingerprint"],
+                wait=True,
+            )
+        self.assertEqual(ctx_err.exception.reason, "context_and_assignments_changed")
+        self.assertEqual(len(agy.calls), 0)
+        self.assertEqual(len(self.store.list_messages(conv["id"])), msgs_before)
+        self.assertEqual(len(self.store.list_runs(conv["id"])), runs_before)
+
+        # Deliberate resend with refreshed preview succeeds.
+        refreshed = ctx_err.exception.current_preview
+        out = orch.dispatch_assignments(
+            conversation_id=conv["id"],
+            assignments=tasks,
+            expected_context_fingerprint=refreshed["context_fingerprint"],
+            expected_assignment_fingerprint=refreshed["assignment_fingerprint"],
+            wait=True,
+        )
+        self.assertEqual(out["run"]["status"], "completed")
+        self.assertEqual(len(agy.calls), 1)
+        self.assertIn("CONCURRENT_ARRIVAL", agy.calls[0].prompt)
+        self.assertIn("Original task", agy.calls[0].prompt)
+        self.assertNotIn("Other task", agy.calls[0].prompt)
 
 
 if __name__ == "__main__":
