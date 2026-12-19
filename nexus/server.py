@@ -20,6 +20,7 @@ from .adapters import AdapterRegistry, build_default_registry
 from .models import ExecutionPolicy, default_db_path
 from .orchestrator import DispatchError, NexusOrchestrator
 from .store import NexusStore, StaleAssignmentError, StaleContextError
+from .workspace import WorkspaceInspectionError, build_isolation_plan, inspect_git_workspace
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ALLOWED_STATIC_FILES: dict[str, tuple[str, str]] = {
@@ -388,6 +389,70 @@ class NexusRequestHandler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = unquote(parsed.path)
         query = parse_qs(parsed.query)
+
+        if path == "/api/workspace/inspect-and-plan":
+            data, ok = self._read_json_body(required=True)
+            if not ok or data is None:
+                return
+            raw_path = data.get("path")
+            raw_targets = data.get("targets")
+            if raw_targets is not None and (
+                not isinstance(raw_targets, list) or not all(isinstance(t, str) for t in raw_targets)
+            ):
+                self._send_error_json(HTTPStatus.BAD_REQUEST, "invalid_targets", "targets must be a list of strings.")
+                return
+
+            resolved_targets: list[str] = []
+            display_names: dict[str, str] = {}
+            unknown_targets: list[str] = []
+            seen_targets: set[str] = set()
+            source_targets = raw_targets if raw_targets is not None else self.server.registry.list_ids()
+            for raw_t in source_targets:
+                pid = self.server.registry.resolve_id(raw_t)
+                if pid is None:
+                    unknown_targets.append(raw_t)
+                    continue
+                if pid not in seen_targets:
+                    seen_targets.add(pid)
+                    resolved_targets.append(pid)
+                    adapter = self.server.registry.get(pid)
+                    display_names[pid] = adapter.display_name if adapter else pid
+            if unknown_targets:
+                self._send_error_json(
+                    HTTPStatus.BAD_REQUEST,
+                    "unknown_targets",
+                    f"Unknown provider target(s): {', '.join(unknown_targets)}",
+                )
+                return
+
+            try:
+                inspection = inspect_git_workspace(raw_path)
+            except WorkspaceInspectionError as exc:
+                self._send_json(
+                    exc.http_status,
+                    {
+                        "error": {
+                            "code": exc.code,
+                            "message": exc.message,
+                        },
+                        "details": exc.details,
+                    },
+                )
+                return
+
+            isolation_plan = build_isolation_plan(
+                inspection,
+                resolved_targets,
+                display_names=display_names,
+            )
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "inspection": inspection,
+                    "isolation_plan": isolation_plan,
+                },
+            )
+            return
 
         if path == "/api/conversations":
             data, ok = self._read_json_body(required=False)

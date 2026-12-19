@@ -46,6 +46,7 @@
         <div class="topbar-actions">
           <button id="renameConvBtn" class="btn btn-sm" type="button" disabled>Rename</button>
           <button id="deleteConvBtn" class="btn btn-sm btn-danger" type="button" disabled>Delete</button>
+          <button id="openWorkspaceBtn" class="btn btn-sm" type="button">Workspace Plan</button>
           <button id="toggleDrawerBtn" class="btn btn-sm" type="button">Event Log</button>
         </div>
       </header>
@@ -118,10 +119,27 @@
       <div class="drawer-tabs">
         <button id="tabEventsBtn" class="drawer-tab active" type="button">Event Log</button>
         <button id="tabProviderBtn" class="drawer-tab" type="button">Provider Info</button>
+        <button id="tabWorkspaceBtn" class="drawer-tab" type="button">Workspace</button>
         <button id="closeDrawerBtn" class="btn btn-xs drawer-close" type="button">Close</button>
       </div>
       <div id="eventsPanel" class="drawer-panel"></div>
       <div id="providerDetailPanel" class="drawer-panel hidden"></div>
+      <div id="workspacePlanPanel" class="drawer-panel hidden">
+        <div class="workspace-notice">
+          <strong>PLANNING ONLY — NOT EXECUTED</strong>
+          <div>Inspects only Git root, HEAD, bare/linked state, and worktree count using a sanitized environment (optional locks, global/system config, fsmonitor, hooks, and submodule recursion disabled). <code>git status</code> is <strong>disabled</strong> so working-tree state is <strong>unknown (not inspected)</strong> — never assumed clean or ready — because repo-configured clean filters can execute arbitrary code and write files. NEXUS returns no file contents, sends nothing to providers, and performs no Git writes.</div>
+        </div>
+        <div class="workspace-warning">
+          <strong>Not a security sandbox:</strong> Git worktrees are NOT a security, filesystem, or confidentiality sandbox. All worktrees share the same <code>.git</code> objects, refs, config, and hooks under your host user account.
+        </div>
+        <form id="workspaceInspectForm" class="workspace-form">
+          <label class="detail-label" for="workspacePathInput">Explicit absolute repository path (no auto-discovery)</label>
+          <input id="workspacePathInput" type="text" class="workspace-input" placeholder="/absolute/path/to/git/repo" autocomplete="off">
+          <button id="workspaceInspectBtn" class="btn btn-primary btn-sm" type="submit">Inspect &amp; Plan (Read-Only)</button>
+        </form>
+        <div id="workspaceError" class="status-notice error hidden"></div>
+        <div id="workspaceResults" class="workspace-results"></div>
+      </div>
     </aside>
   </div>
   <script src="/static/app.js"></script>

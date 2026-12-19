@@ -115,6 +115,11 @@ class ServerSecurityAndIntegrationTests(unittest.TestCase):
                     self.assertIn("max-height: 180px", css)
             self.assertIn("Per-Agent Assignments", html_text)
             self.assertIn("may appear in later shared context", html_text)
+            self.assertIn("PLANNING ONLY", html_text)
+            self.assertIn("NOT a security, filesystem, or confidentiality sandbox", html_text)
+            self.assertIn("unknown (not inspected)", html_text)
+            self.assertIn("clean filters", html_text)
+            self.assertNotIn("No file contents are read", html_text)
 
             # Spoofed Host header blocked.
             status, _, _ = self._req(port, "GET", "/api/status", headers={"Host": "evil.example:80"})
@@ -295,6 +300,78 @@ class ServerSecurityAndIntegrationTests(unittest.TestCase):
                 headers=same_origin,
             )
             self.assertEqual(status, 400)
+
+            # Workspace inspect-and-plan endpoint requires CSRF, blocks bad Origin, keeps providers disabled,
+            # and performs read-only planning on a temporary repo without mutating conversations.
+            status, _, _ = self._req(
+                port,
+                "POST",
+                "/api/workspace/inspect-and-plan",
+                body={"path": str(self._tmp.name)},
+            )
+            self.assertEqual(status, 403)
+
+            status, _, _ = self._req(
+                port,
+                "POST",
+                "/api/workspace/inspect-and-plan",
+                body={"path": str(self._tmp.name)},
+                headers={CSRF_HEADER_NAME: csrf, "Origin": "https://evil.example"},
+            )
+            self.assertEqual(status, 403)
+
+            temp_repo = Path(self._tmp.name) / "ws-repo"
+            temp_repo.mkdir()
+            import subprocess as _sp
+            _sp.run(["git", "-C", str(temp_repo), "init", "-b", "main"], check=True, capture_output=True)
+
+            # Regression: GET /api/workspace/inspect-and-plan must NOT exist (even with JSON body and CSRF).
+            status, _, _ = self._req(
+                port,
+                "GET",
+                "/api/workspace/inspect-and-plan",
+                body={"path": str(temp_repo), "targets": ["antigravity"]},
+                headers=same_origin,
+            )
+            self.assertEqual(status, 404)
+
+            # Also rejected without CSRF.
+            status, _, _ = self._req(
+                port,
+                "GET",
+                "/api/workspace/inspect-and-plan",
+                body={"path": str(temp_repo)},
+            )
+            self.assertEqual(status, 404)
+
+            msgs_before_ws = len(server.store.list_messages(conv_id))
+            runs_before_ws = len(server.store.list_runs(conv_id))
+            status, _, raw = self._req(
+                port,
+                "POST",
+                "/api/workspace/inspect-and-plan",
+                body={"path": str(temp_repo), "targets": ["antigravity", "claude", "gemini"]},
+                headers=same_origin,
+            )
+            self.assertEqual(status, 200)
+            ws_data = json.loads(raw.decode("utf-8"))
+            self.assertEqual(Path(ws_data["inspection"]["repo_root"]), temp_repo.resolve())
+            self.assertTrue(ws_data["inspection"]["head_unborn"])
+            self.assertEqual(ws_data["inspection"]["status"]["working_tree_state"], "unknown_not_inspected")
+            self.assertIsNone(ws_data["inspection"]["status"]["clean"])
+            self.assertFalse(ws_data["inspection"]["git_status_invoked"])
+            self.assertEqual(ws_data["isolation_plan"]["mode"], "planning_only")
+            self.assertFalse(ws_data["isolation_plan"]["executed"])
+            self.assertFalse(ws_data["isolation_plan"]["creates_git_writes"])
+            self.assertFalse(ws_data["isolation_plan"]["sent_to_providers"])
+            self.assertFalse(ws_data["isolation_plan"]["worktrees_are_security_sandbox"])
+            self.assertFalse(ws_data["isolation_plan"]["plan_ready_for_future_review"])
+            self.assertEqual(ws_data["isolation_plan"]["agent_count"], 3)
+            self.assertEqual(len(server.store.list_messages(conv_id)), msgs_before_ws)
+            self.assertEqual(len(server.store.list_runs(conv_id)), runs_before_ws)
+            # Every real provider remains disabled.
+            status, _, raw = self._req(port, "GET", "/api/providers")
+            self.assertTrue(all(not p["execution_enabled"] for p in json.loads(raw.decode("utf-8"))["providers"]))
         finally:
             self._stop_server(server, thread)
 

@@ -69,6 +69,7 @@ const dom = {
   emptyNewConvBtn: document.getElementById("emptyNewConvBtn"),
   renameConvBtn: document.getElementById("renameConvBtn"),
   deleteConvBtn: document.getElementById("deleteConvBtn"),
+  openWorkspaceBtn: document.getElementById("openWorkspaceBtn"),
   toggleDrawerBtn: document.getElementById("toggleDrawerBtn"),
   statusNotice: document.getElementById("statusNotice"),
   timeline: document.getElementById("timeline"),
@@ -96,9 +97,16 @@ const dom = {
   inspectorDrawer: document.getElementById("inspectorDrawer"),
   tabEventsBtn: document.getElementById("tabEventsBtn"),
   tabProviderBtn: document.getElementById("tabProviderBtn"),
+  tabWorkspaceBtn: document.getElementById("tabWorkspaceBtn"),
   closeDrawerBtn: document.getElementById("closeDrawerBtn"),
   eventsPanel: document.getElementById("eventsPanel"),
   providerDetailPanel: document.getElementById("providerDetailPanel"),
+  workspacePlanPanel: document.getElementById("workspacePlanPanel"),
+  workspaceInspectForm: document.getElementById("workspaceInspectForm"),
+  workspacePathInput: document.getElementById("workspacePathInput"),
+  workspaceInspectBtn: document.getElementById("workspaceInspectBtn"),
+  workspaceError: document.getElementById("workspaceError"),
+  workspaceResults: document.getElementById("workspaceResults"),
 };
 
 function showNotice(message, kind = "info") {
@@ -830,11 +838,147 @@ function renderEvents() {
 
 function openDrawer(tab) {
   dom.inspectorDrawer.classList.remove("hidden");
-  const showEvents = tab !== "provider";
+  const showEvents = tab === "events";
+  const showProvider = tab === "provider";
+  const showWorkspace = tab === "workspace";
   dom.tabEventsBtn.classList.toggle("active", showEvents);
-  dom.tabProviderBtn.classList.toggle("active", !showEvents);
+  dom.tabProviderBtn.classList.toggle("active", showProvider);
+  dom.tabWorkspaceBtn.classList.toggle("active", showWorkspace);
   dom.eventsPanel.classList.toggle("hidden", !showEvents);
-  dom.providerDetailPanel.classList.toggle("hidden", showEvents);
+  dom.providerDetailPanel.classList.toggle("hidden", !showProvider);
+  dom.workspacePlanPanel.classList.toggle("hidden", !showWorkspace);
+}
+
+function renderWorkspacePlan(data) {
+  dom.workspaceResults.textContent = "";
+  const insp = data.inspection;
+  const plan = data.isolation_plan;
+  if (!insp || !plan) return;
+
+  const summary = el("div", "detail-block");
+  const topBadges = el("div", "workspace-status-grid");
+  topBadges.appendChild(el("span", "badge badge-info", "PLANNING ONLY"));
+  topBadges.appendChild(el("span", "badge badge-muted", "NO GIT WRITES"));
+  topBadges.appendChild(el("span", "badge badge-muted", "NO FILE CONTENT OUTPUT"));
+  topBadges.appendChild(el("span", "badge badge-muted", "NOT SENT TO PROVIDERS"));
+  topBadges.appendChild(el("span", "badge badge-warn", "STATUS DISABLED (FILTERS)"));
+  topBadges.appendChild(el("span", "badge badge-muted", "SUBMODULES UNCHECKED"));
+  if (insp.is_symlink) {
+    topBadges.appendChild(el("span", "badge badge-warn", "symlink resolved"));
+  }
+  if (insp.is_bare) {
+    topBadges.appendChild(el("span", "badge badge-warn", "bare repo"));
+  }
+  if (insp.is_linked_worktree) {
+    topBadges.appendChild(el("span", "badge badge-info", "linked worktree"));
+  }
+  summary.appendChild(topBadges);
+
+  summary.appendChild(el("div", "detail-label", "Resolved repository root"));
+  summary.appendChild(el("div", "detail-mono", insp.repo_root));
+  if (insp.is_symlink) {
+    summary.appendChild(el("div", "detail-label", "Input path (symlinked)"));
+    summary.appendChild(el("div", "detail-mono", insp.input_path));
+  }
+
+  summary.appendChild(el("div", "detail-label", "HEAD"));
+  let headText = "unborn (no commits)";
+  if (!insp.head_unborn) {
+    headText = insp.detached_head
+      ? `detached at ${insp.head_short} (${insp.head_commit})`
+      : `${insp.head_branch} @ ${insp.head_short}`;
+  }
+  summary.appendChild(el("div", "detail-mono", headText));
+
+  summary.appendChild(el("div", "detail-label", "Working tree state (fail-closed)"));
+  const st = insp.status || {};
+  const stGrid = el("div", "workspace-status-grid");
+  if (insp.is_bare) {
+    stGrid.appendChild(el("span", "badge badge-muted", "n/a (bare)"));
+  } else {
+    stGrid.appendChild(el("span", "badge badge-warn", "unknown (not inspected)"));
+  }
+  stGrid.appendChild(el("span", "badge badge-muted", "git status: disabled"));
+  stGrid.appendChild(el("span", "badge badge-muted", "plan ready: false"));
+  if (st.has_gitmodules) {
+    stGrid.appendChild(el("span", "badge badge-warn", ".gitmodules present (unchecked)"));
+  }
+  if (insp.existing_worktree_count !== null && insp.existing_worktree_count !== undefined) {
+    stGrid.appendChild(el("span", "badge badge-muted", `worktrees: ${insp.existing_worktree_count}`));
+  }
+  summary.appendChild(stGrid);
+  if (st.reason) {
+    summary.appendChild(el("div", "resolved-hint", st.reason));
+  }
+  dom.workspaceResults.appendChild(summary);
+
+  if (plan.blockers && plan.blockers.length) {
+    const bBlock = el("div", "detail-block");
+    bBlock.appendChild(el("div", "detail-label", "Plan blockers"));
+    const ul = el("ul", "detail-list");
+    for (const b of plan.blockers) ul.appendChild(el("li", "", b));
+    bBlock.appendChild(ul);
+    dom.workspaceResults.appendChild(bBlock);
+  }
+
+  if (plan.warnings && plan.warnings.length) {
+    const wBlock = el("div", "detail-block");
+    wBlock.appendChild(el("div", "detail-label", "Warnings"));
+    const ul = el("ul", "detail-list");
+    for (const w of plan.warnings) ul.appendChild(el("li", "", w));
+    wBlock.appendChild(ul);
+    dom.workspaceResults.appendChild(wBlock);
+  }
+
+  const agentsBlock = el("div", "detail-block");
+  agentsBlock.appendChild(
+    el("div", "detail-label", `Future per-agent isolation plan (${plan.agent_count} agents · NOT CREATED)`)
+  );
+  if (!plan.agents || !plan.agents.length) {
+    agentsBlock.appendChild(el("div", "resolved-hint", "Select 1 or more targets in the composer to include them in the plan."));
+  } else {
+    for (const item of plan.agents) {
+      const card = el("div", "workspace-agent-card");
+      card.style.borderLeftColor = providerColor(item.provider_id);
+      const head = el("div", "provider-card-top");
+      head.appendChild(el("strong", "", `${item.provider_name} (${item.provider_id})`));
+      head.appendChild(el("span", "badge badge-warn", "NOT CREATED"));
+      card.appendChild(head);
+      card.appendChild(el("div", "detail-mono", `branch: ${item.proposed_branch}`));
+      card.appendChild(el("div", "detail-mono", `dir: ${item.proposed_worktree_label}`));
+      agentsBlock.appendChild(card);
+    }
+  }
+  dom.workspaceResults.appendChild(agentsBlock);
+}
+
+async function handleWorkspaceInspect(event) {
+  event.preventDefault();
+  dom.workspaceError.classList.add("hidden");
+  dom.workspaceError.textContent = "";
+  dom.workspaceResults.textContent = "";
+
+  const targetPath = dom.workspacePathInput.value.trim();
+  if (!targetPath) {
+    dom.workspaceError.textContent = "Enter an explicit absolute directory path to inspect.";
+    dom.workspaceError.classList.remove("hidden");
+    return;
+  }
+
+  dom.workspaceInspectBtn.disabled = true;
+  try {
+    const targets = Array.from(state.selectedTargets).sort();
+    const data = await apiRequest("/api/workspace/inspect-and-plan", {
+      method: "POST",
+      body: { path: targetPath, targets },
+    });
+    renderWorkspacePlan(data);
+  } catch (err) {
+    dom.workspaceError.textContent = err.message;
+    dom.workspaceError.classList.remove("hidden");
+  } finally {
+    dom.workspaceInspectBtn.disabled = false;
+  }
 }
 
 function stopPolling() {
@@ -1210,6 +1354,8 @@ dom.promptInput.addEventListener("keydown", (e) => {
   }
 });
 dom.composerForm.addEventListener("submit", handleSubmit);
+dom.openWorkspaceBtn.addEventListener("click", () => openDrawer("workspace"));
+dom.workspaceInspectForm.addEventListener("submit", handleWorkspaceInspect);
 dom.toggleDrawerBtn.addEventListener("click", () => {
   if (dom.inspectorDrawer.classList.contains("hidden")) {
     openDrawer("events");
@@ -1222,6 +1368,7 @@ dom.tabProviderBtn.addEventListener("click", () => {
   openDrawer("provider");
   renderProviderDetail();
 });
+dom.tabWorkspaceBtn.addEventListener("click", () => openDrawer("workspace"));
 dom.closeDrawerBtn.addEventListener("click", () => dom.inspectorDrawer.classList.add("hidden"));
 
 bootstrap();
