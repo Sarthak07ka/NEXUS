@@ -60,6 +60,7 @@ AVAILABILITY_LOCAL_UNAVAILABLE = "local_unavailable"
 AVAILABILITY_UNSUPPORTED = "unsupported"   # No supported, documented headless integration exists
 
 APPLE_LOCAL_ID = "apple-local"
+OLLAMA_CANDIDATE_BLOCK_REASON = "Ollama live execution is hard-disabled pending runtime and model conformance."
 ASSIGNMENT_REQUIRED = "Apple on-device inference requires Per-Agent Assignments and a verified exact preview."
 
 # Provider cost policies.
@@ -299,6 +300,9 @@ class ExecutionPolicy:
 
     def evaluate(self, info: ProviderInfo) -> tuple[bool, str | None, str | None]:
         """Return (allowed, error_code, error_message) for invoking a provider."""
+        if info.integration_kind == "ollama_candidate":
+            return False, "ollama_live_hard_disabled", OLLAMA_CANDIDATE_BLOCK_REASON
+
         if info.is_test_only:
             if self.allow_test_adapters:
                 return True, None, None

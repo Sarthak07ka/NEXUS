@@ -1,5 +1,6 @@
 """Rehearse the proposed Ollama API handoff with no server or real models."""
 
+from dataclasses import replace
 import json
 from pathlib import Path
 import subprocess
@@ -10,10 +11,50 @@ from unittest.mock import Mock, patch
 
 from nexus.adapters import build_default_registry
 from nexus.apple_local import _AppleLocalAdapter
-from nexus.models import ExecutionPolicy, sha256_text
+from nexus.models import ExecutionPolicy, ProviderRequest, ProviderResponse, sha256_text
+from nexus.ollama_candidate import (
+    MAX_ANSWER_BYTES,
+    MAX_PROMPT_BYTES,
+    MAX_RESPONSE_BYTES,
+    MODEL,
+    OllamaCandidateAdapter,
+    OllamaContractError,
+    decode_answer,
+    encode_assignment,
+)
 from nexus.orchestrator import DispatchError, NexusOrchestrator
 from nexus.store import NexusStore, StaleAssignmentError
 from nexus.testing.fake_adapters import TestOnlyFakeAdapter
+
+
+def synthetic_reply(**fields):
+    return json.dumps({
+        "model": MODEL, "done": True, "done_reason": "stop",
+        "response": "Ollama synthetic answer", **fields,
+    }).encode()
+
+
+class OfflineOllamaAdapter(TestOnlyFakeAdapter):
+    """Exercise the real pure codec with an in-memory transport."""
+
+    def __init__(self, transport):
+        super().__init__("ollama-local", "Ollama candidate [TEST ONLY]")
+        self.transport = transport
+
+    def invoke(self, request):
+        try:
+            body, timeout = encode_assignment(request)
+            final_answer = decode_answer(self.transport(body, timeout))
+        except TimeoutError:
+            return ProviderResponse(
+                self.provider_id, "timeout", error_code="offline_timeout",
+                error_message="The synthetic transport timed out.",
+            )
+        except OllamaContractError as exc:
+            return ProviderResponse(
+                self.provider_id, "error", error_code="offline_contract_error", error_message=str(exc),
+            )
+        return ProviderResponse(self.provider_id, "completed", content=final_answer, model="qwen3:4b-fixture")
 
 
 class OllamaConformanceRehearsal(unittest.TestCase):
@@ -40,23 +81,16 @@ class OllamaConformanceRehearsal(unittest.TestCase):
             return subprocess.CompletedProcess([], 0, b"Apple synthetic answer")
 
         self.apple_runner = self.enterContext(patch.object(apple, "_run", side_effect=apple_runner))
-        self.mock_transport = Mock()
-
-        def capture_api_request(request):
-            # Proposed raw API envelope only. This fake knows nothing about model tokens or templates.
-            self.mock_transport(json.dumps({
-                "model": "qwen3:4b",
-                "prompt": request.prompt,
-                "raw": True,
-                "stream": False,
-                "options": {"num_predict": 256},
-            }).encode())
+        def respond(body, timeout):
             barrier.wait()
+            if mode == "timeout":
+                raise TimeoutError("SYNTHETIC_PRIVATE_DETAIL")
+            if mode == "reasoning":
+                return synthetic_reply(thinking="SYNTHETIC_PRIVATE_DETAIL")
+            return synthetic_reply()
 
-        self.ollama = TestOnlyFakeAdapter(
-            "ollama-local", "Ollama candidate [TEST ONLY]", mode=mode,
-            on_invoke=capture_api_request, response_text="Ollama synthetic answer",
-        )
+        self.mock_transport = Mock(side_effect=respond)
+        self.ollama = OfflineOllamaAdapter(self.mock_transport)
         self.registry.register(apple)
         self.registry.register(self.ollama)
 
@@ -95,7 +129,9 @@ class OllamaConformanceRehearsal(unittest.TestCase):
         results = {row["provider_id"]: row for row in dispatch["results"]}
 
         self.mock_transport.assert_called_once()
-        envelope = json.loads(self.mock_transport.call_args.args[0])
+        body, timeout = self.mock_transport.call_args.args
+        self.assertEqual(timeout, 60)
+        envelope = json.loads(body)
         self.assertEqual(envelope, {
             "model": "qwen3:4b",
             "prompt": per_target["ollama-local"]["outgoing_prompt"],
@@ -150,3 +186,92 @@ class OllamaConformanceRehearsal(unittest.TestCase):
         self.mock_transport.assert_called_once()
         self.spawn.assert_not_called()
         self.socket.assert_not_called()
+
+    def test_rejected_reasoning_never_enters_conversation_history(self):
+        self.register_fakes(mode="reasoning")
+        dispatch = self.submit(self.engine.preview_assignments(self.cid, self.tasks))
+        self.assertEqual(dispatch["run"]["status"], "partial")
+        results = {row["provider_id"]: row for row in dispatch["results"]}
+        self.assertEqual(results["ollama-local"]["error_code"], "offline_contract_error")
+        self.assertEqual(results["apple-local"]["status"], "completed")
+        self.assertNotIn("SYNTHETIC_PRIVATE_DETAIL", repr(self.store.list_messages(self.cid)))
+        preview = self.engine.preview_assignments(self.cid, self.tasks)
+        self.assertNotIn("SYNTHETIC_PRIVATE_DETAIL", repr(preview))
+
+    def test_manually_registered_production_candidate_and_direct_call_are_blocked(self):
+        candidate = OllamaCandidateAdapter()
+        self.registry.register(candidate)
+        self.assertFalse(candidate.probe().readiness["live_invocation_allowed"])
+        tasks = {"ollama-local": "Synthetic assignment"}
+        preview = self.engine.preview_assignments(self.cid, tasks)
+        result = self.submit(preview, tasks)["results"][0]
+        self.assertEqual(result["status"], "disabled_policy")
+        self.assertEqual(result["error_code"], "ollama_live_hard_disabled")
+        direct = candidate.invoke(contract_request("Synthetic assignment"))
+        self.assertEqual(direct.status, "disabled_policy")
+        self.assertEqual(direct.content, "")
+        self.spawn.assert_not_called()
+        self.socket.assert_not_called()
+
+
+def contract_request(prompt):
+    return ProviderRequest(
+        "request", "conversation", "run", prompt, 120, kind="assignments",
+        metadata={
+            "assignment_fingerprint": "a" * 64,
+            "outgoing_prompt_sha256": sha256_text(prompt),
+        },
+    )
+
+
+class OllamaCodecTests(unittest.TestCase):
+    def test_encoder_uses_only_exact_prompt_and_fixed_settings(self):
+        request = contract_request(" \tLiteral <think> text é\n ")
+        request.metadata["workspace"] = "PRIVATE"
+        request.context_messages.append({"content": "PRIVATE"})
+        body, timeout = encode_assignment(request)
+        self.assertEqual(json.loads(body)["prompt"], request.prompt)
+        self.assertNotIn(b"PRIVATE", body)
+        self.assertEqual(timeout, 60)
+
+    def test_encoder_rejects_wrong_mode_hash_or_bounds(self):
+        request = contract_request("Synthetic task")
+        invalid = [
+            replace(request, kind="handoff"),
+            replace(request, metadata={"outgoing_prompt_sha256": sha256_text(request.prompt)}),
+            replace(request, prompt="Changed"),
+            replace(request, timeout_seconds=float("nan")),
+            contract_request(""),
+            contract_request("é" * MAX_PROMPT_BYTES),
+        ]
+        for case in invalid:
+            with self.subTest(case=case.kind), self.assertRaises(OllamaContractError):
+                encode_assignment(case)
+        body, _ = encode_assignment(contract_request("x" * MAX_PROMPT_BYTES))
+        self.assertEqual(len(json.loads(body)["prompt"]), MAX_PROMPT_BYTES)
+
+    def test_decoder_rejects_unexpected_or_oversized_responses(self):
+        invalid = [
+            b"", b"\xff", b"{}{}", b'{"model":"x","model":"y"}',
+            b" " * (MAX_RESPONSE_BYTES + 1),
+            synthetic_reply(model="unexpected"),
+            synthetic_reply(done=1),
+            synthetic_reply(done_reason="length"),
+            synthetic_reply(tool_calls=[]),
+            synthetic_reply(context=[1]),
+            synthetic_reply(thinking="PRIVATE"),
+            synthetic_reply(response="<think>PRIVATE</think> answer"),
+            synthetic_reply(response=" "),
+            synthetic_reply(response="\ud800"),
+            synthetic_reply(response="é" * MAX_ANSWER_BYTES),
+            synthetic_reply(eval_count=257),
+            synthetic_reply(eval_count=True),
+        ]
+        for index, response in enumerate(invalid):
+            with self.subTest(index=index), self.assertRaises(OllamaContractError) as error:
+                decode_answer(response)
+            self.assertNotIn("PRIVATE", str(error.exception))
+        self.assertEqual(
+            decode_answer(synthetic_reply(response=" Final answer.\n", eval_count=8, thinking="")),
+            " Final answer.\n",
+        )
